@@ -1,0 +1,9 @@
+[project]
+name = "cmux-bridge"
+version = "0.1.0"
+description = "ACP server that lets cc-connect drive existing Claude Code sessions inside cmux surfaces"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false

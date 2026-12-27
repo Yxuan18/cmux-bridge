@@ -1,0 +1,145 @@
+"""All user-facing copy for the phone side (Feishu / WeChat). One place, so the
+experience reads like one voice.
+
+Rules for every string here (see UX_REVIEW.md):
+  1. name the session it is about: 「chat」
+  2. say what happened; on failure add the one next step
+  3. no internal words: no acp / cmux-bridge / surface / transcript / socket / session id / Esc
+  4. short: one message, no tables, no "请稍后重试" without saying what to do
+  5. never claim success or completion that did not happen
+"""
+
+from __future__ import annotations
+
+from .discovery import state_label
+
+
+def _q(name: str) -> str:
+    return f"「{name}」" if name else "会话"
+
+
+# ---- first contact / not bound to a session --------------------------------
+
+def onboarding(sessions: list[tuple[str, str]] | None, error: str = "") -> str:
+    """sessions: [(name, state), ...] in the same order as /list (1-based)."""
+    if error:
+        return (
+            "👋 还没有选择会话，也读不到 cmux 的会话列表（cmux 可能没在运行）。\n"
+            "在 Mac 上确认 cmux 开着，然后发 /list。"
+        )
+    if not sessions:
+        return (
+            "👋 还没有选择会话，cmux 里现在也没有正在运行的 Claude Code 会话。\n"
+            "在 Mac 的 cmux 里打开会话后，发 /list 再选。"
+        )
+    lines = [
+        "👋 还没有选择会话。这里只接管 cmux 里已经在跑的 Claude Code 会话，不会新开一个。",
+        "",
+        "现在可以接管：",
+    ]
+    for i, (name, state) in enumerate(sessions, 1):
+        lines.append(f"{i}. {name} — {state_label(state)}")
+    lines += ["", "发 /switch 1 选中第 1 个，然后直接发消息就行。发 /list 可以随时看列表。"]
+    return "\n".join(lines)
+
+
+def no_session_picked() -> str:
+    return "这条消息没有对应的会话。发 /list 选一个。"
+
+
+# ---- submit failures (acp_server prefixes "⚠️ ") -----------------------------
+
+def empty() -> str:
+    return "消息是空的，没有发送。"
+
+
+def busy_lock(name: str) -> str:
+    return f"{_q(name)}上一条还在发送中，这条没发。几秒后再试一次。"
+
+
+def busy_running(name: str) -> str:
+    return f"{_q(name)}正在处理上一轮，还没结束，这条没发。等它回完，或者发 /stop 中断它。"
+
+
+def cmux_timeout() -> str:
+    return "没法确认消息有没有送达（后台没响应）。发 /list 看一眼状态，再决定要不要重发。"
+
+
+def cmux_down() -> str:
+    return "连不上 cmux（它可能没在运行），没发送。在 Mac 上确认 cmux 开着后再试。"
+
+
+def session_gone(name: str) -> str:
+    return f"{_q(name)}已经不在 cmux 里了（可能退出了），没发送。发 /list 重新选一个。"
+
+
+def state_unknown(name: str) -> str:
+    return f"{_q(name)}现在的界面不是 Claude 的输入框（可能还在忙，或弹了别的东西），为了安全没发。发 /list 看一眼它的状态。"
+
+
+def dialog_open(name: str) -> str:
+    return f"{_q(name)}正弹着一个确认框，等你在 Mac 上处理，这条没发。处理完再发就行。"
+
+
+def draft_present(name: str) -> str:
+    return f"{_q(name)}的输入框里还有没发出去的草稿（在 Mac 上打的），为了不盖掉它，这条没发。草稿处理掉以后再发。"
+
+
+def duplicate() -> str:
+    return "这条和刚发出去的内容一样，已经跳过（30 秒内不重复发）。"
+
+
+def cmd_failed(detail: str) -> str:
+    return f"cmux 没有执行这次操作：{detail}"
+
+
+def no_ack(name: str) -> str:
+    return f"已经打进{_q(name)}的输入框，但 15 秒内没看到它开始处理，可能没送进对话。发 /read 看看有没有到。"
+
+
+def timeout(name: str) -> str:
+    return f"等了 30 分钟还没有回复，{_q(name)}可能还在跑。发 /read 看进展，或者 /stop 中断。"
+
+
+def cancelled(name: str) -> str:
+    return f"⏹ 已让{_q(name)}中断。它停在哪一步不知道，发 /read 看最近记录。"
+
+
+def no_text(name: str) -> str:
+    return f"{_q(name)}结束了这一轮，但没有文字回复。发 /read 看看发生了什么。"
+
+
+def session_ended(name: str) -> str:
+    return f"{_q(name)}在回复过程中退出了，这一轮没有结果。发 /list 重新选一个。"
+
+
+def internal(detail: str) -> str:
+    return f"内部出错：{detail}。发 /list 重试。"
+
+
+def dialog_during_turn(name: str) -> str:
+    return f"{_q(name)}弹出了确认框，正在等你在 Mac 上点。点完再发消息就行，这一轮先不算完成。"
+
+
+# ---- /read ----------------------------------------------------------------
+
+def read_header(name: str, n: int) -> str:
+    return f"📋 {_q(name)}最近 {n} 条："
+
+
+def read_empty(name: str) -> str:
+    return f"{_q(name)}还没有可显示的对话记录。"
+
+
+def read_no_path(name: str) -> str:
+    return f"{_q(name)}没有可读的对话记录。"
+
+
+# ---- ACP-level rejections ---------------------------------------------------
+
+def not_text() -> str:
+    return "现在只支持文字，图片和文件还没做。"
+
+
+def list_unavailable(detail: str) -> str:
+    return f"读不到会话列表：{detail[:160]}"

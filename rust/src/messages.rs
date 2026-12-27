@@ -1,0 +1,254 @@
+//! All user-facing copy for the phone side (Feishu / WeChat). One place, so the
+//! experience reads like one voice.
+//!
+//! Rules for every string here (see UX_REVIEW.md):
+//!   1. name the session it is about: 「chat」
+//!   2. say what happened; on failure add the one next step
+//!   3. no internal words: no acp / cmux-bridge / surface / transcript / socket / session id / Esc
+//!   4. short: one message, no tables, no "请稍后重试" without saying what to do
+//!   5. never claim success or completion that did not happen
+
+use crate::discovery::state_label;
+
+fn q(name: &str) -> String {
+    if name.is_empty() {
+        "会话".to_string()
+    } else {
+        format!("「{}」", name)
+    }
+}
+
+// ---- first contact / not bound to a session --------------------------------
+
+/// sessions: [(name, state), ...] in the same order as /list (1-based).
+pub fn onboarding(sessions: Option<&[(String, String)]>, error: &str) -> String {
+    if !error.is_empty() {
+        return "👋 还没有选择会话，也读不到 cmux 的会话列表（cmux 可能没在运行）。\n在 Mac 上确认 cmux 开着，然后发 /list。".to_string();
+    }
+    let sessions = match sessions {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return "👋 还没有选择会话，cmux 里现在也没有正在运行的 Claude Code 会话。\n在 Mac 的 cmux 里打开会话后，发 /list 再选。".to_string();
+        }
+    };
+    let mut lines: Vec<String> = vec![
+        "👋 还没有选择会话。这里只接管 cmux 里已经在跑的 Claude Code 会话，不会新开一个。".to_string(),
+        String::new(),
+        "现在可以接管：".to_string(),
+    ];
+    for (i, (name, state)) in sessions.iter().enumerate() {
+        lines.push(format!("{}. {} — {}", i + 1, name, state_label(state)));
+    }
+    lines.push(String::new());
+    lines.push("发 /switch 1 选中第 1 个，然后直接发消息就行。发 /list 可以随时看列表。".to_string());
+    lines.join("\n")
+}
+
+#[allow(dead_code)]
+pub fn no_session_picked() -> String {
+    "这条消息没有对应的会话。发 /list 选一个。".to_string()
+}
+
+// ---- submit failures (acp_server prefixes "⚠️ ") -----------------------------
+
+pub fn empty() -> String {
+    "消息是空的，没有发送。".to_string()
+}
+
+pub fn busy_lock(name: &str) -> String {
+    format!("{}上一条还在发送中，这条没发。几秒后再试一次。", q(name))
+}
+
+pub fn busy_running(name: &str) -> String {
+    format!("{}正在处理上一轮，还没结束，这条没发。等它回完，或者发 /stop 中断它。", q(name))
+}
+
+pub fn cmux_timeout() -> String {
+    "没法确认消息有没有送达（后台没响应）。发 /list 看一眼状态，再决定要不要重发。".to_string()
+}
+
+pub fn cmux_down() -> String {
+    "连不上 cmux（它可能没在运行），没发送。在 Mac 上确认 cmux 开着后再试。".to_string()
+}
+
+pub fn session_gone(name: &str) -> String {
+    format!("{}已经不在 cmux 里了（可能退出了），没发送。发 /list 重新选一个。", q(name))
+}
+
+pub fn state_unknown(name: &str) -> String {
+    format!("{}现在的界面不是 Claude 的输入框（可能还在忙，或弹了别的东西），为了安全没发。发 /list 看一眼它的状态。", q(name))
+}
+
+pub fn dialog_open(name: &str) -> String {
+    format!("{}正弹着一个确认框，等你在 Mac 上处理，这条没发。处理完再发就行。", q(name))
+}
+
+pub fn draft_present(name: &str) -> String {
+    format!("{}的输入框里还有没发出去的草稿（在 Mac 上打的），为了不盖掉它，这条没发。草稿处理掉以后再发。", q(name))
+}
+
+pub fn duplicate() -> String {
+    "这条和刚发出去的内容一样，已经跳过（30 秒内不重复发）。".to_string()
+}
+
+pub fn cmd_failed(detail: &str) -> String {
+    format!("cmux 没有执行这次操作：{}", detail)
+}
+
+pub fn no_ack(name: &str) -> String {
+    format!("已经打进{}的输入框，但 15 秒内没看到它开始处理，可能没送进对话。发 /read 看看有没有到。", q(name))
+}
+
+pub fn timeout(name: &str) -> String {
+    format!("等了 30 分钟还没有回复，{}可能还在跑。发 /read 看进展，或者 /stop 中断。", q(name))
+}
+
+pub fn cancelled(name: &str) -> String {
+    format!("⏹ 已让{}中断。它停在哪一步不知道，发 /read 看最近记录。", q(name))
+}
+
+pub fn no_text(name: &str) -> String {
+    format!("{}结束了这一轮，但没有文字回复。发 /read 看看发生了什么。", q(name))
+}
+
+pub fn session_ended(name: &str) -> String {
+    format!("{}在回复过程中退出了，这一轮没有结果。发 /list 重新选一个。", q(name))
+}
+
+pub fn internal(detail: &str) -> String {
+    format!("内部出错：{}。发 /list 重试。", detail)
+}
+
+pub fn dialog_during_turn(name: &str) -> String {
+    format!("{}弹出了确认框，正在等你在 Mac 上点。点完再发消息就行，这一轮先不算完成。", q(name))
+}
+
+// ---- /read ----------------------------------------------------------------
+
+pub fn read_header(name: &str, n: usize) -> String {
+    format!("📋 {}最近 {} 条：", q(name), n)
+}
+
+pub fn read_empty(name: &str) -> String {
+    format!("{}还没有可显示的对话记录。", q(name))
+}
+
+pub fn read_no_path(name: &str) -> String {
+    format!("{}没有可读的对话记录。", q(name))
+}
+
+// ---- ACP-level rejections ---------------------------------------------------
+
+pub fn not_text() -> String {
+    "现在只支持文字，图片和文件还没做。".to_string()
+}
+
+pub fn list_unavailable(detail: &str) -> String {
+    format!("读不到会话列表：{}", crate::util::truncate_chars(detail, 160))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JARGON: &[&str] = &[
+        "acp",
+        "cmux-bridge",
+        "surface",
+        "transcript",
+        "socket",
+        "Esc",
+        "SessionEnd",
+        "session id",
+        "unbound",
+    ];
+
+    #[test]
+    fn onboarding_lists_sessions_with_numbers_matching_list_order() {
+        let sessions = vec![
+            ("chat".to_string(), "等待输入".to_string()),
+            ("tstools".to_string(), "正在运行".to_string()),
+        ];
+        let t = onboarding(Some(&sessions), "");
+        assert!(t.contains("1. chat — 💤 等待输入"));
+        assert!(t.contains("2. tstools — ⏳ 正在运行"));
+        assert!(t.contains("/switch 1"));
+        assert!(t.contains("/list"));
+    }
+
+    #[test]
+    fn onboarding_no_sessions_points_to_list() {
+        let t = onboarding(Some(&[]), "");
+        assert!(t.contains("/list"));
+        assert!(!t.contains("/switch"));
+    }
+
+    #[test]
+    fn onboarding_list_error_says_cmux_may_be_down() {
+        let t = onboarding(None, "boom");
+        assert!(t.contains("/list"));
+        assert!(t.contains("cmux"));
+    }
+
+    #[test]
+    fn failures_name_session_and_next_step() {
+        let cases: Vec<(&str, String)> = vec![
+            ("busy_lock", busy_lock("chat")),
+            ("busy_running", busy_running("chat")),
+            ("session_gone", session_gone("chat")),
+            ("state_unknown", state_unknown("chat")),
+            ("dialog_open", dialog_open("chat")),
+            ("draft_present", draft_present("chat")),
+            ("no_ack", no_ack("chat")),
+            ("timeout", timeout("chat")),
+            ("cancelled", cancelled("chat")),
+            ("no_text", no_text("chat")),
+            ("session_ended", session_ended("chat")),
+            ("dialog_during_turn", dialog_during_turn("chat")),
+        ];
+        for (name, t) in cases {
+            assert!(t.contains("「chat」"), "{} missing session name: {}", name, t);
+            assert!(t.contains('/') || t.contains('再'), "{} should point at a next step: {}", name, t);
+        }
+    }
+
+    #[test]
+    fn copy_carries_no_jargon() {
+        let sessions = vec![("chat".to_string(), "等待输入".to_string())];
+        let blobs = vec![
+            onboarding(Some(&sessions), ""),
+            onboarding(Some(&[]), ""),
+            onboarding(None, "x"),
+            empty(),
+            busy_lock("chat"),
+            busy_running("chat"),
+            cmux_timeout(),
+            cmux_down(),
+            session_gone("chat"),
+            state_unknown("chat"),
+            dialog_open("chat"),
+            draft_present("chat"),
+            duplicate(),
+            cmd_failed("x"),
+            no_ack("chat"),
+            timeout("chat"),
+            cancelled("chat"),
+            no_text("chat"),
+            session_ended("chat"),
+            internal("x"),
+            dialog_during_turn("chat"),
+            read_header("chat", 3),
+            read_empty("chat"),
+            read_no_path("chat"),
+            not_text(),
+            list_unavailable("x"),
+        ];
+        for b in blobs {
+            let lower = b.to_lowercase();
+            for word in JARGON {
+                assert!(!lower.contains(&word.to_lowercase()), "{:?} in {:?}", word, b);
+            }
+        }
+    }
+}
+

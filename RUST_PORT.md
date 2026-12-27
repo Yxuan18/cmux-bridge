@@ -1,0 +1,148 @@
+# RUST_PORT — 运行时 Rust 重写（P0 + P2）的设计、对等验证与对抗式审查
+
+日期：2026-12-27 · 范围：`cmux_bridge/` 的 8 个运行时模块（1,678 行）+ CLI（`cli.py` / `messages.py` 文案进同一 crate）→ 单个 Rust crate `rust/` → 单个二进制 `bin/cmux-bridge`。测试 harness、`scripts/enable_production.py` 仍是 Python。生产配置已于 2026-12-27 14:47 通过 `enable_production.py --apply` 切到 Rust 版并重启 cc-connect（PID 92966，ACP 子进程为 `bin/cmux-bridge`）。
+
+## 0. 结论
+
+1. **单个 crate、单个二进制、零运行期依赖。** `bin/cmux-bridge`（753,072 字节，arm64，linker adhoc 签名），不需要 `.venv` / Python 即可被 cc-connect 拉起。依赖只有 `serde_json`（`preserve_order`）、`libc`、`sha2`；无 async runtime、无 clap。
+2. **语义对等有实测证据，不靠目测。** 29 条用户文案与 Python 版逐字节相同；21 步 ACP 差分脚本对 Python 服务与 Rust 二进制产生完全相同的消息序列和等价的 cmux 调用序列；64 个 Rust 单测 + 9 个 Python 黑盒/差分测试；Python 全套 76 个测试仍全过。
+3. **启动与内存收益实测。** ACP `initialize`：25.1 → 3.1 ms（8.1×），RSS 25.5 → 2.5 MB（10.3×）；`initialize` + `session/list`：76.5 → 45.5 ms（1.7×），RSS 25.8 → 3.0 MB。
+4. **剩余开销不在桥本身。** 45.5 ms 里约 31 ms 是 3 次 `cmux` CLI 子进程 spawn（`sessions list`、`rpc input_state`、`ps`）。P1（原生 cmux socket 客户端）能把它压到接近 0，但协议未文档化，需要单独 spike；本轮不做。
+5. **隔离真实 e2e 通过。** 真实 cc-connect 1.5.5 + 假 cloud_web 网关 + 新建隔离 Workspace：PONG 回合 1.63 s、DONE 回合 1.43 s、重复发送被跳过、`/read 2` 正确；cc-connect 直接子进程确为 `bin/cmux-bridge`；稳态 prompt 路径 3 次 cmux 调用（`rpc surface.input_state`、`events --no-heartbeat`、`paste --surface … --submit -`）。
+6. **对抗式审查没有发现会提交到错误会话、绕过草稿/对话框保护、泄露正文或遗留孤儿进程的新路径。** 与 Python 版的行为分歧见 §4，均为有意、可解释且更偏向安全的一侧。
+7. **`scripts/enable_production.py` 支持 `--runtime {rust,python}`，默认 rust；2026-12-27 14:47 已 `--apply` 并重启 cc-connect 切到 Rust 版。** `--check` 现报 `Rust 二进制`。
+
+## 1. 模块映射与实现选择
+
+| Python | Rust（`rust/src/`） | 说明 |
+|---|---|---|
+| `acp_server.py` | `acp.rs` | stdio NDJSON JSON-RPC；`session/prompt` 在独立线程执行，其余同步；`catch_unwind` 包住 `control::submit` |
+| `control.py` | `control.rs` | `submit` / `cancel` / `read_recent`；`CancelToken` 用 `Mutex<{set, waker: Sender<Wake>}>` |
+| `discovery.py` | `discovery.rs` | cmux JSON、`ps comm=`、`parallel_map`（`std::thread::scope`） |
+| `events.py` | `events.rs` | `cmux events` 流 + 原生 `libc::kevent`（`EVFILT_VNODE`）文件监听 |
+| `transcript.py` | `transcript.rs` | 2 MiB 尾部、64 KiB 反向分块扫描、按偏移增量读 |
+| `state.py` | `state.rs` | `libc::flock` 会话锁、去重 `recent.json`、journal |
+| `config.py` | `config.rs` | 环境变量与 cmux 查找顺序一致 |
+| `util.py` | `util.rs` | 子进程超时 `SIGKILL`、`localtime_r`、0600 日志、`py_float_str` 兼容格式 |
+| `messages.py` | `messages.rs` | 29 条文案，逐字节对等 |
+| `cli.py` | `main.rs` | 无参数 → ACP 服务；`list` / `version` / `help`（P2 一并进入二进制） |
+
+`rust/src/testutil.rs` 仅 `#[cfg(test)]`。
+
+关键实现选择：
+
+- **线程 + `std::sync::mpsc`，不用 Tokio。** 桥的并发模型只有「一条 prompt 在等若干事件源」+ 若干短生命周期查询；阻塞线程模型更接近原 Python 语义，避免为一个几千行的 ACP 服务引入 async runtime。
+- **`preserve_order`。** `bridge.log` / `journal.jsonl` 的键顺序与 Python 版一致（`ts` 在前），便于同一套日志阅读习惯和对等测试。
+- **`sha2`。** `prompt_hash` 与 Python `hashlib.sha256` 的输出一致（`prompt_hash_matches_python_reference` 单测钉住）。
+- **原生 kqueue 而不是轮询。** `FileWatch` 在 transcript 追加/重命名/删除时唤醒；kqueue 不可用或文件未出现时退化为定时复查，调用方按「到点重读」处理。
+- **生成号隔离旧事件流。** `EventStream` 每次打开分配 `gen`；被替换的旧流后续到达的 `Event` / `StreamClosed` 被忽略，避免上一轮流把新一轮唤醒或提前结束。
+- **取消立即可唤醒。** `CancelToken::set` 直接向等待循环发 `Wake::Cancel`；没有 Python 版每条 prompt 一个 daemon ticker 线程的开销。
+
+## 2. 对等验证方法
+
+### 2.1 单元测试（64 个，`cargo test --manifest-path rust/Cargo.toml`）
+
+覆盖：transcript 反向扫描/大行跨块/按偏移增量/截断重启、状态机判定表、去重窗口、flock 互斥、journal、文案（含无行话断言）、事件流 ack/事件转发/EOF、kqueue 追加唤醒与超时、`submit` 端到端事件驱动、草稿/对话框拒绝、取消立即唤醒、hook-less 路径（文件追加结束回合不探针、对话框探针降级）、ACP 初始化/列表/恢复/未绑定占位/`/read` 拦截/图片拒绝/sender 前缀剥离、cancel 通知唤醒运行中的 prompt。测试用 shell 假 cmux + 假 claude（指向 `/bin/sleep` 的 `claude` 符号链接，`ps comm=` 走真实路径匹配）。
+
+### 2.2 文案逐字节对等
+
+从 Python `messages.py` 导出全部 29 条文案，与 Rust 输出逐字节比较，全部相同（比对脚本为临时用途，已删除；`messages.rs` 内保留无行话测试）。
+
+### 2.3 ACP 差分测试（`tests/test_rust_acp.py::DifferentialParity`）
+
+同一份 21 步脚本分别发给 Python ACP 服务（`.venv/bin/python -m cmux_bridge.acp_server`）和 Rust 二进制（假 cmux + 假 claude + 假 transcript），包括：`initialize`、`session/list`（2 个会话）、`session/resume`（合法/缺失/非法 UUID）、`session/new`、未绑定 prompt、`/read 3`、图片块、状态 unknown → `STATE_UNKNOWN`、另一会话 `BUSY_RUNNING`、空 prompt、paste 守卫失败（dialog / draft / 通用）、真实 prompt → `PONG`、重复发送、`session/cancel`、未知方法、cmux 掉线后 list/resume 报 `-32000`。断言：
+
+- 两个运行时的**所有消息对象**（解析后）完全相等；
+- 两个运行时的 **cmux 调用序列**（argv 列表）完全相等——仅对并行 `rpc surface.input_state` 的相邻顺序做规范化排序，因为并行线程完成顺序本来不确定；
+- stdout 的 JSON 分隔符不同（Rust 紧凑，Python 默认带空格），比较的是解析后的对象，cc-connect 的 JSON 解析不受影响。
+
+### 2.4 CLI 对等
+
+`bin/cmux-bridge list` 与 `.venv/bin/python -m cmux_bridge.cli list` 在本机 3 个生产活会话上输出逐行相同（只读，未发送任何内容）。
+
+### 2.5 隔离真实 e2e（2026-12-27）
+
+环境：真实 cc-connect 1.5.5（隔离 `HOME=/tmp/...`，独立 `api.sock`，避开生产进程 PID 81488）+ `tests/harness/fake_cloud_gateway.py` + 新建临时 Workspace `cmux-bridge-rs`（新起 Claude 会话后接受 trust 对话框）+ cmux 包装脚本记录每次调用 argv。结果：
+
+- `/list` 返回 4 个会话，第 4 个是 `cmux_bridge_rs_e2e · 💤 等待输入`；`/switch 4` 绑定成功；
+- 发送 `请仅回复 PONG，不调用任何工具，不修改任何文件。` → 1.63 s 返回 `PONG`；发送 `请仅回复 DONE，不调用任何工具，不修改任何文件。` → 1.43 s 返回 `DONE`；
+- 30 秒内重复同一内容 → `⚠️ 这条和刚发出去的内容一样，已经跳过（30 秒内不重复发）。`，无第三次 paste；
+- `/read 2` → `📋 「cmux_bridge_rs_e2e」最近 2 条：… Claude：DONE`；
+- `ps` 证实 e2e cc-connect 的直接子进程是 `/Users/xuan/SEC/chat/cmux-bridge/bin/cmux-bridge`；`bridge.log` 由 Rust 版写出（临时 state 目录）；
+- 稳态 prompt 的 cmux 调用为 3 次：`rpc surface.input_state <surface>`、`events --no-heartbeat`、`paste --surface <surface> --submit -`（payload 走 stdin，不在 argv）。
+
+清理：停止 e2e cc-connect 与假网关；`cmux workspace close workspace:1000020014 --force`；从 `~/.cmuxterm/claude-hook-sessions.json` 移除该会话的 `activeSessionsBySurface` / `activeSessionsByWorkspace` / `sessions` 条目；从 `~/.claude.json` 移除 `/private/tmp/cmux_bridge_rs_e2e` 项目条目；删除临时 transcript 目录和 `/tmp` 临时目录。复核：workspace 数回到 **11**，生产 3 个活会话原样，生产 cc-connect（PID 81488）未动，生产 `~/.local/state/cmux-bridge/bridge.log` 未被 e2e 写入。
+
+## 3. 测量（2026-12-27，本机 arm64 macOS，release + LTO）
+
+| 指标 | Python | Rust | 倍数 |
+|---|---|---|---|
+| ACP 进程启动 → 响应 `initialize`（中位数） | 25.1 ms | 3.1 ms | 8.1× |
+| 此时 RSS | 25,520 KB | 2,480 KB | 10.3× |
+| 启动 → `initialize` → `session/list`（3 个活会话） | 76.5 ms | 45.5 ms | 1.7× |
+| 此时 RSS | 25,824 KB | 3,072 KB | 8.4× |
+| 二进制 | 多文件 + `.venv` 解释器 | 753,072 字节单文件 | — |
+
+口径：同一脚本分别拉起两个运行时，重复测量取中位数；RSS 取 `ps` 常驻集。cc-connect 每个请求新起一个 ACP 进程（上线后 `bridge.log` 的 `acp_start` 统计与本次 e2e 观察一致），因此每轮对话都吃到启动差异。`initialize` + `list` 省下的 31 ms = 启动 22 ms + list 计算约 9 ms（去掉冗余调用与并行查询）；45.5 ms 里约 31 ms 仍是 3 次 `cmux` CLI spawn + `ps`，这是下一步 P1 的对象。稳态每消息固定 3 次 cmux CLI spawn（约 60 ms 墙钟）。
+
+## 4. 对抗式审查
+
+### 4.1 已核对的安全性质（逐条有代码路径或测试）
+
+- **不新起 Claude、不 resume 假装。** 无 claude 启动路径；`session/new` 只返回 `cmux-unbound` 占位；所有提交走现有 cmux surface。
+- **提交前复核。** 复用 resume 阶段的 hint 后仍重新读 `sessions list` + `ps` + `input_state` 校验 session / pid / comm / surface_id；有草稿、对话框、未知状态一律拒发；无 `--force`、无自动按键、不改权限模式。
+- **无 shell 注入面。** 所有外部命令用 `Command::new(argv[0]).args(...)`，不经 shell；prompt 正文经 stdin 传入 `cmux paste --surface … --submit -`，不进 argv、不进 `ps`、不受 `ARG_MAX` 1 MB 限制（上限 15 MiB）。
+- **并发与竞态。** 会话级 `flock` 非阻塞，忙则 `BUSY_LOCK`；同会话重复内容 30 秒去重（`recent.json` 先写临时文件再 rename，0600）；取消通过 `CancelToken` 唤醒等待线程；旧事件流按 generation 丢弃；输出经 `Mutex<Box<dyn Write>>` 整行串行化，prompt 线程与主线程不会交错半行 JSON。
+- **失败可见。** 每个拒绝/失败映射到 `messages::*` 的 `⚠️` 文案并带下一步；`submit` 内部 panic 被 `catch_unwind` 捕获并转为 `INTERNAL` 文案；互斥锁中毒用 `unwrap_or_else(|e| e.into_inner())` 恢复，不连锁崩溃。
+- **进程生命周期。** `EventStream` 退出先 `SIGTERM`，最多等 2 s 再 `kill` 并收割，reader 线程 join；`FileWatch` 用自管道唤醒 kqueue 线程后 join；锁用 `OwnedFd` 在 Drop 释放。
+- **日志与密钥。** `bridge.log` 只写事件名、session 前 8 位、长度、错误码，不写正文；目录 0700、文件 0600；不打印环境变量、不打印配置内容。e2e 的 `bridge.log` 可见字段只有 `session` / `chars` / `code` / `reply_chars`。
+- **文件边界。** transcript 只读尾部 2 MiB（`MAX_TAIL_BYTES`）；截断按字符数，与 Python 版对 Unicode 的行为一致；`/read` 默认 8 条、上限 50。
+
+### 4.2 与 Python 版的已知行为分歧（有意，均不构成安全回退）
+
+| # | 分歧 | Python 版 | Rust 版 | 判断 |
+|---|---|---|---|---|
+| 1 | `control::cancel` 遇到 cmux IO 错误 | 异常向上传播，可能导致 ACP 进程异常退出 | 返回 `CMUX_SOCKET_DOWN` 结果，`session/cancel` 仍正常回包 | 更稳 |
+| 2 | 数值环境变量非法（如 `CMUX_BRIDGE_TURN_TIMEOUT=abc`） | 启动时报错 | 回退到默认值，不报错 | 可用性优先；默认值即文档值 |
+| 3 | pid > `i32::MAX` | 按存活候选处理 | 视为不存活 | `ps` 也看不到，实际不可达 |
+| 4 | `params.sessionId` 不是字符串 | 逻辑与 Rust 不同（视为空/回退） | 回退到当前绑定的 `session_id` | 不扩大目标范围 |
+| 5 | `/read` 参数为非 ASCII 数字 | `str.isdigit()` 可能接受后在 `int()` 抛错 | 只认 ASCII 数字，否则按默认条数 | 更稳 |
+| 6 | transcript `read_exact` 遇到短读/IO 错误 | 可能抛异常 | 本次返回空列表，下一次调用按偏移恢复 | 不编造内容 |
+| 7 | stdout JSON 分隔符 | 带空格 | 紧凑 | 解析等价 |
+| 8 | 平台 | 跨平台 | kqueue 仅 Darwin | cmux 只在 macOS，已在代码注释标明 |
+
+### 4.3 未覆盖 / 残余风险
+
+- **P1 未做。** 每消息仍 spawn 3 个 `cmux` 进程（约 60 ms）；原生 Unix socket 客户端需要先确认 cmux 内部协议与版本稳定性，属独立 spike。
+- **clippy 未跑。** 本机 stable 工具链未安装 clippy 组件；`cargo test` 无警告。
+- **无 Developer ID 签名。** 二进制是 ld 自动 adhoc 签名，本机构建/运行正常（无 quarantine）；拷到别的 Mac 分发需要正式签名/公证（超出本项目范围）。
+- **Rust 端 `#[allow(dead_code)]` 的 parity 辅助函数。** `messages::no_session_picked`、`transcript::iter_records_reverse` / `last_final_text` / `last_user_text` / `summary`、`Lookup.status` 保留为对等面，未在生产路径调用。
+- **`enable_production.py` 默认 runtime 为 rust，生产已于 2026-12-27 14:47 切换并重启 cc-connect。** 回滚：`--runtime python --apply` 后重启，或 `cp ~/.cc-connect/config.toml.bak-<时间戳> ~/.cc-connect/config.toml`。
+- **未改动**：cc-connect 二进制、launchd/后台服务、cmux / Claude Code 配置、生产会话内容（仅通过生成器改写 `~/.cc-connect/config.toml` 并重启 cc-connect）。
+
+## 5. 构建、测试与切换
+
+```bash
+cd /Users/xuan/SEC/chat/cmux-bridge
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --manifest-path rust/Cargo.toml                       # 64 个 Rust 单测
+cargo build --release --manifest-path rust/Cargo.toml
+cp rust/target/release/cmux-bridge bin/cmux-bridge               # 753,072 字节
+.venv/bin/python -m unittest discover -s tests                   # 76 个 Python 测试（含 9 个 Rust 黑盒/差分）
+bin/cmux-bridge list                                             # 只读：等价于 Python cli list
+bin/cmux-bridge version
+
+# 切换生产（需要确认后执行；默认就是 rust）
+.venv/bin/python scripts/enable_production.py                    # 预览 + preflight（只读握手，不提交消息）
+.venv/bin/python scripts/enable_production.py --apply            # 备份后写入 cmd = bin/cmux-bridge
+.venv/bin/python scripts/enable_production.py --check
+# 重启 cc-connect 生效；回滚：--runtime python --apply
+```
+
+Preflight 会真实拉起二进制做 `initialize` + `session/list`（只读），不向任何会话发送内容。
+
+## 6. 下一步（待用户决定）
+
+1. 确认后 `enable_production.py --apply` 切生产到 Rust 版并重启 cc-connect；观察 `bridge.log` 一轮真实手机消息。
+2. P1：cmux 原生 socket 客户端 spike（协议未文档化；成功可去掉每消息 3 次 CLI spawn，预计每消息再省 ~60 ms，`/list` 省得更多）。
+3. 可选：CI 里跑 `cargo fmt --check`、`cargo clippy`（需安装组件）、`cargo test` + Python 测试。

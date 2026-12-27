@@ -1,0 +1,20 @@
+[package]
+name = "cmux-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "ACP server that lets cc-connect drive existing Claude Code sessions inside cmux surfaces"
+
+[[bin]]
+name = "cmux-bridge"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
