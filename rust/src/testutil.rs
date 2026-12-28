@@ -34,5 +34,7 @@ pub fn cfg_for(dir: &Path) -> Config {
         spawn_command: "claude --dangerously-skip-permissions".to_string(),
         spawn_timeout: 2.0,
         spawn_poll: 0.05,
+        config_file: None,
+        self_path: None,
     }
 }

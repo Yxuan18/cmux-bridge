@@ -9,7 +9,11 @@ the bridge never spawns claude directly outside cmux.
 from __future__ import annotations
 
 import json
+import os
+import queue
 import re
+import stat
+import subprocess
 import sys
 import threading
 
@@ -22,6 +26,40 @@ _SENDER_PREFIX = re.compile(r"^\[cc-connect sender_id=[^\]]*\]\n")
 # "启动 Agent 会话失败" in the chat. Return this placeholder id instead and keep
 # the failure text for the next prompt, which is shown to the user.
 UNBOUND_SID = "cmux-unbound"
+
+
+def _binary_stamp(path: str | None):
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _preflight_binary(path: str) -> tuple[bool, str | None]:
+    try:
+        cp = subprocess.run(
+            [path, "version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "自检超时"
+    except OSError as e:
+        return False, str(e)
+    if cp.returncode != 0:
+        detail = (cp.stderr or cp.stdout or "").strip().splitlines()
+        return False, f"退出码 {cp.returncode}: {detail[0][:120] if detail else ''}"
+    if not (cp.stdout or "").strip():
+        return False, "新版本没有输出版本号"
+    return True, None
 
 
 def _onboarding_text() -> str:
@@ -43,6 +81,48 @@ class AcpServer:
         self._spawn_lock = threading.Lock()
         self._spawn_error: str | None = None
         self._stop = False
+        self._cfg_lock = threading.Lock()
+        self._self_path = config.SELF_PATH
+        self._bin_baseline = _binary_stamp(self._self_path)
+        self._bin_failed = None
+        self._refresh_config()
+
+    # ---- config / reload -------------------------------------------------
+    def _refresh_config(self) -> tuple[bool, str | None]:
+        with self._cfg_lock:
+            changed, err = config.refresh()
+            if err:
+                log_event("config_reload_failed", detail=err[:200])
+            return changed, err
+
+    def _binary_reload_ready(self) -> tuple[bool, str | None]:
+        if not self._self_path:
+            return False, None
+        stamp = _binary_stamp(self._self_path)
+        if stamp is None or stamp == self._bin_baseline or stamp == self._bin_failed:
+            return False, None
+        ok, err = _preflight_binary(self._self_path)
+        if ok:
+            return True, None
+        self._bin_failed = stamp
+        log_event("reload_preflight_failed", path=self._self_path, detail=(err or "")[:200])
+        return False, err
+
+    def _request_exit(self, reason: str) -> None:
+        if not self._stop:
+            self._stop = True
+            log_event("acp_reload_exit", reason=reason, pid=os.getpid())
+
+    def _maybe_auto_reload(self) -> None:
+        with self._inflight_lock:
+            if self._inflight:
+                return
+        _changed, err = self._refresh_config()
+        if err:
+            return
+        ready, _ = self._binary_reload_ready()
+        if ready:
+            self._request_exit("binary_changed")
 
     # ---- transport -------------------------------------------------------
     def _send(self, obj: dict) -> None:
@@ -129,12 +209,15 @@ class AcpServer:
             )
             return
         if method == "session/list":
+            self._refresh_config()
             self._handle_list(mid)
             return
         if method in ("session/resume", "session/load"):
+            self._refresh_config()
             self._handle_resume(mid, params)
             return
         if method == "session/new":
+            self._refresh_config()
             cwd = params.get("cwd") if isinstance(params.get("cwd"), str) else ""
             try:
                 live = discovery.spawn_session(cwd)
@@ -213,6 +296,7 @@ class AcpServer:
 
     def _handle_prompt(self, mid, params: dict) -> None:
         sid = params.get("sessionId") or self._session_id
+        cfg_changed, cfg_err = self._refresh_config()
         blocks = params.get("prompt")
         texts: list[str] = []
         if isinstance(blocks, list):
@@ -224,6 +308,10 @@ class AcpServer:
                     return
         text = "\n".join(texts).strip()
         text = _SENDER_PREFIX.sub("", text).strip()
+
+        if text == "/reload":
+            self._handle_reload(mid, sid, cfg_changed, cfg_err)
+            return
 
         if sid == UNBOUND_SID or not isinstance(sid, str) or not discovery.valid_uuid(sid):
             # Never falls through to control.submit: no session was chosen.
@@ -244,6 +332,7 @@ class AcpServer:
             out = control.read_recent(sid, n)
             self._emit_text(sid, out.text if out.ok else f"⚠️ {out.text}")
             self._reply_result(mid, {"stopReason": "end_turn"})
+            self._maybe_auto_reload()
             return
 
         cancel_ev = threading.Event()
@@ -267,6 +356,41 @@ class AcpServer:
             self._emit_text(sid, f"⚠️ {out.text}")
         self._reply_result(mid, {"stopReason": out.stop_reason if out.ok else "end_turn"})
         log_event("acp_prompt_done", session=sid[:8], ok=out.ok, code=out.code, reply_chars=len(out.text))
+        self._maybe_auto_reload()
+
+    def _handle_reload(self, mid, sid, cfg_changed: bool, cfg_err: str | None) -> None:
+        emit_sid = sid if isinstance(sid, str) and sid else UNBOUND_SID
+        with self._inflight_lock:
+            busy = bool(self._inflight)
+        if busy:
+            self._emit_text(emit_sid, "⚠️ 当前有回合进行中，请结束后再发 /reload。")
+            self._reply_result(mid, {"stopReason": "end_turn"})
+            return
+        if cfg_err:
+            self._emit_text(emit_sid, f"⚠️ 配置文件无效，已保留上一份有效配置：{cfg_err[:120]}")
+            self._reply_result(mid, {"stopReason": "end_turn"})
+            return
+        bound = isinstance(sid, str) and discovery.valid_uuid(sid)
+        if bound:
+            bin_ready, bin_err = self._binary_reload_ready()
+            if bin_err:
+                self._emit_text(emit_sid, f"⚠️ 新版本自检失败，继续使用当前进程：{bin_err[:120]}")
+                self._reply_result(mid, {"stopReason": "end_turn"})
+                return
+        else:
+            bin_ready = False
+        if bin_ready:
+            msg = "已准备重载，下一条消息生效。"
+        elif cfg_changed:
+            msg = "配置已重载，下一条消息生效。"
+        elif bound:
+            msg = "没有需要重载的变更。"
+        else:
+            msg = "当前未绑定会话，暂不执行二进制重载。"
+        self._emit_text(emit_sid, msg)
+        self._reply_result(mid, {"stopReason": "end_turn"})
+        if bin_ready:
+            self._request_exit("manual_reload")
 
 
 def main() -> int:
@@ -277,16 +401,37 @@ def main() -> int:
     except (AttributeError, ValueError):
         pass
     server = AcpServer()
-    log_event("acp_start", pid=__import__("os").getpid(), cmux=config.CMUX_BIN)
+    log_event("acp_start", pid=os.getpid(), cmux=config.CMUX_BIN)
+    q: queue.Queue = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for raw in sys.stdin:
+                q.put(raw)
+        except OSError as e:
+            q.put(("__error__", str(e)))
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
     try:
-        for raw in sys.stdin:
-            server.feed_line(raw)
+        while True:
+            try:
+                item = q.get(timeout=0.05)
+            except queue.Empty:
+                if server._stop:
+                    break
+                continue
+            if item is None:
+                break
+            if isinstance(item, tuple):
+                log_event("acp_stdin_error", detail=item[1][:200])
+                break
+            server.feed_line(item)
             if server._stop:
                 break
     except KeyboardInterrupt:
         pass
-    except OSError as e:
-        log_event("acp_stdin_error", detail=str(e)[:200])
     finally:
         log_event("acp_exit")
     return 0

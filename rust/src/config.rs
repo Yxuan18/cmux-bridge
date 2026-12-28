@@ -1,11 +1,13 @@
 //! Paths, timeouts, and tunables. Everything overridable by environment for tests.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub cmux_bin: String,
     pub state_dir: PathBuf,
@@ -33,6 +35,10 @@ pub struct Config {
     pub spawn_timeout: f64,
     /// Poll interval while waiting for the new session.
     pub spawn_poll: f64,
+    /// Optional bridge-owned config file (hot-read; never contains secrets).
+    pub config_file: Option<PathBuf>,
+    /// The executable to watch for a new build (production: current_exe).
+    pub self_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -52,6 +58,8 @@ impl Config {
                 .unwrap_or_else(|| "claude --dangerously-skip-permissions".to_string()),
             spawn_timeout: env_f64("CMUX_BRIDGE_SPAWN_TIMEOUT", 25.0),
             spawn_poll: env_f64("CMUX_BRIDGE_SPAWN_POLL", 0.25),
+            config_file: config_file_path(),
+            self_path: env::current_exe().ok(),
         }
     }
 }
@@ -123,4 +131,383 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 fn env_nonempty(name: &str) -> Option<String> {
     env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+
+fn config_file_path() -> Option<PathBuf> {
+    if let Ok(v) = env::var("CMUX_BRIDGE_CONFIG") {
+        let t = v.trim();
+        // An explicitly empty CMUX_BRIDGE_CONFIG disables the file (tests).
+        return if t.is_empty() { None } else { Some(PathBuf::from(t)) };
+    }
+    let base = match env::var("XDG_CONFIG_HOME") {
+        Ok(x) if !x.trim().is_empty() => PathBuf::from(x.trim()),
+        _ => home_dir().join(".config"),
+    };
+    Some(base.join("cmux-bridge").join("config.toml"))
+}
+
+/// Result of a config-file refresh. `error` is only set when the file's
+/// stamp changed and the new content is invalid, so callers can log once.
+pub struct RefreshResult {
+    pub changed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = fs::metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        dev: md.dev(),
+        ino: md.ino(),
+        mtime_sec: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+        len: md.len(),
+    })
+}
+
+/// Holds the startup/env base config and the last valid file overlay.
+pub struct ConfigStore {
+    base: Config,
+    current: Config,
+    stamp: Option<FileStamp>,
+    last_error: Option<String>,
+}
+
+impl ConfigStore {
+    pub fn new(base: Config) -> ConfigStore {
+        let mut s = ConfigStore {
+            base: base.clone(),
+            current: base,
+            stamp: None,
+            last_error: None,
+        };
+        let r = s.refresh();
+        if let Some(e) = r.error {
+            // Caller (AcpServer) logs this with the startup config.
+            s.last_error = Some(e);
+        }
+        s
+    }
+
+    pub fn current(&self) -> &Config {
+        &self.current
+    }
+
+    /// Return (and clear) the startup error so the server can log it once.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+
+    pub fn refresh(&mut self) -> RefreshResult {
+        let Some(path) = self.base.config_file.clone() else {
+            return RefreshResult { changed: false, error: None };
+        };
+        let Some(stamp) = file_stamp(&path) else {
+            // Missing/removed file: keep the last valid values (and env base).
+            return RefreshResult { changed: false, error: None };
+        };
+        if self.stamp.as_ref() == Some(&stamp) {
+            return RefreshResult { changed: false, error: None };
+        }
+        self.stamp = Some(stamp);
+        let parsed = fs::read_to_string(&path)
+            .map_err(|e| format!("无法读取配置文件 {}: {}", path.display(), e))
+            .and_then(|text| parse_flat_toml(&text))
+            .and_then(|pairs| {
+                let mut next = self.base.clone();
+                apply_file_pairs(&mut next, &pairs)?;
+                Ok(next)
+            });
+        match parsed {
+            Ok(next) => {
+                let changed = next != self.current;
+                self.current = next;
+                self.last_error = None;
+                RefreshResult { changed, error: None }
+            }
+            Err(e) => {
+                let fresh = self.last_error.as_deref() != Some(e.as_str());
+                if fresh {
+                    self.last_error = Some(e.clone());
+                    RefreshResult { changed: false, error: Some(e) }
+                } else {
+                    RefreshResult { changed: false, error: None }
+                }
+            }
+        }
+    }
+}
+
+fn strip_inline_comment(s: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if c == '"' {
+            in_double = true;
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '#' {
+            return s[..i].trim();
+        }
+    }
+    s.trim()
+}
+
+fn decode_double_quoted(inner: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => return Err(format!("不支持的转义: \\{}", other)),
+            None => return Err("字符串以反斜杠结尾".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_flat_toml(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            return Err(format!("第 {} 行: 不支持分区表，只能写顶层 key = value", line_no));
+        }
+        let Some(eq) = line.find('=') else {
+            return Err(format!("第 {} 行: 缺少 '='", line_no));
+        };
+        let key = line[..eq].trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(format!("第 {} 行: 非法 key {:?}", line_no, key));
+        }
+        let raw_val = strip_inline_comment(line[eq + 1..].trim());
+        if raw_val.is_empty() {
+            return Err(format!("第 {} 行: key {} 缺少值", line_no, key));
+        }
+        pairs.push((key.to_string(), raw_val.to_string()));
+    }
+    Ok(pairs)
+}
+
+enum FileVal {
+    Str(String),
+    Num(f64),
+    Int(i64),
+}
+
+fn parse_file_value(raw: &str) -> Result<FileVal, String> {
+    if raw.starts_with('"') {
+        if raw.len() < 2 || !raw.ends_with('"') {
+            return Err(format!("字符串未闭合: {}", raw));
+        }
+        return Ok(FileVal::Str(decode_double_quoted(&raw[1..raw.len() - 1])?));
+    }
+    if raw.starts_with('\'') {
+        if raw.len() < 2 || !raw.ends_with('\'') {
+            return Err(format!("字符串未闭合: {}", raw));
+        }
+        return Ok(FileVal::Str(raw[1..raw.len() - 1].to_string()));
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return Ok(FileVal::Int(i));
+    }
+    if let Ok(f) = raw.parse::<f64>() {
+        if f.is_finite() {
+            return Ok(FileVal::Num(f));
+        }
+    }
+    Err(format!("无法解析的值: {}", raw))
+}
+
+fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (key, raw) in pairs {
+        if !seen.insert(key.clone()) {
+            return Err(format!("重复的 key: {}", key));
+        }
+        let val = parse_file_value(raw)?;
+        match key.as_str() {
+            "spawn_cwd" => {
+                let FileVal::Str(s) = val else { return Err("spawn_cwd 必须是字符串".to_string()) };
+                let t = s.trim();
+                if t.is_empty() {
+                    cfg.spawn_cwd = None;
+                } else {
+                    let p = Path::new(t);
+                    if !p.is_absolute() {
+                        return Err(format!("spawn_cwd 必须是绝对路径: {}", t));
+                    }
+                    match fs::metadata(p) {
+                        Ok(m) if m.is_dir() => cfg.spawn_cwd = Some(t.to_string()),
+                        _ => return Err(format!("spawn_cwd 不是已存在的目录: {}", t)),
+                    }
+                }
+            }
+            "spawn_name" => {
+                let FileVal::Str(s) = val else { return Err("spawn_name 必须是字符串".to_string()) };
+                let t = s.trim();
+                if t.is_empty() {
+                    return Err("spawn_name 不能为空".to_string());
+                }
+                cfg.spawn_name = t.to_string();
+            }
+            "spawn_command" => {
+                let FileVal::Str(s) = val else { return Err("spawn_command 必须是字符串".to_string()) };
+                let t = s.trim();
+                if t.is_empty() {
+                    return Err("spawn_command 不能为空".to_string());
+                }
+                cfg.spawn_command = t.to_string();
+            }
+            "spawn_timeout" => cfg.spawn_timeout = num_positive(key, &val)?,
+            "spawn_poll" => cfg.spawn_poll = num_positive(key, &val)?,
+            "cs_timeout" => cfg.cs_timeout = num_positive(key, &val)?,
+            "ack_timeout" => cfg.ack_timeout = num_positive(key, &val)?,
+            "turn_timeout" => cfg.turn_timeout = num_positive(key, &val)?,
+            "hookless_poll" => cfg.hookless_poll = num_positive(key, &val)?,
+            "dedup_window" => {
+                let f = num_value(key, &val)?;
+                if f < 0.0 {
+                    return Err("dedup_window 不能为负".to_string());
+                }
+                cfg.dedup_window = f;
+            }
+            "read_default" => {
+                let FileVal::Int(i) = val else { return Err("read_default 必须是整数".to_string()) };
+                if !(1..=50).contains(&i) {
+                    return Err("read_default 必须在 1..50 之间".to_string());
+                }
+                cfg.read_default = i as usize;
+            }
+            other => return Err(format!("未知配置项: {}", other)),
+        }
+    }
+    Ok(())
+}
+
+fn num_value(key: &str, val: &FileVal) -> Result<f64, String> {
+    let f = match val {
+        FileVal::Num(f) => *f,
+        FileVal::Int(i) => *i as f64,
+        FileVal::Str(_) => return Err(format!("{} 必须是数字", key)),
+    };
+    if !f.is_finite() {
+        return Err(format!("{} 必须是有限数字", key));
+    }
+    Ok(f)
+}
+
+fn num_positive(key: &str, val: &FileVal) -> Result<f64, String> {
+    let f = num_value(key, val)?;
+    if f <= 0.0 {
+        return Err(format!("{} 必须大于 0", key));
+    }
+    Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Config {
+        Config {
+            cmux_bin: "cmux".to_string(),
+            state_dir: PathBuf::from("/tmp/state"),
+            cs_timeout: 20.0,
+            ack_timeout: 15.0,
+            turn_timeout: 1800.0,
+            hookless_poll: 2.0,
+            dedup_window: 30.0,
+            read_default: 5,
+            spawn_cwd: None,
+            spawn_name: "新会话".to_string(),
+            spawn_command: "claude --dangerously-skip-permissions".to_string(),
+            spawn_timeout: 25.0,
+            spawn_poll: 0.25,
+            config_file: None,
+            self_path: None,
+        }
+    }
+
+    #[test]
+    fn file_overrides_env_and_rejects_unknown() {
+        let dir = std::env::temp_dir().join(format!("cmux-bridge-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let path = dir.join("config.toml");
+        let text = format!(
+            "# comment\nspawn_cwd = \"{}\" # inline\nspawn_name = \"新名字\"\nread_default = 7\nspawn_timeout = 12.5\n",
+            cwd.display()
+        );
+        fs::write(&path, text).unwrap();
+        let mut b = base();
+        b.config_file = Some(path.clone());
+        let mut store = ConfigStore::new(b);
+        assert_eq!(store.current().spawn_cwd.as_deref(), Some(cwd.to_str().unwrap()));
+        assert_eq!(store.current().spawn_name, "新名字");
+        assert_eq!(store.current().read_default, 7);
+        assert_eq!(store.current().spawn_timeout, 12.5);
+
+        // Invalid update is rejected; last valid values stay.
+        fs::write(&path, "spawn_cwd = \"relative/path\"\n").unwrap();
+        // ensure a different mtime/inode stamp even on coarse filesystems
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "unknown_key = 1\n").unwrap();
+        let r = store.refresh();
+        assert!(r.error.is_some());
+        assert_eq!(store.current().spawn_name, "新名字");
+
+        fs::write(&path, "spawn_name = \"\"\n").unwrap();
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "spawn_name = \"\"\n").unwrap();
+        let r = store.refresh();
+        assert!(r.error.is_some());
+        assert_eq!(store.current().spawn_name, "新名字");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_inside_strings_are_kept() {
+        let pairs = parse_flat_toml("spawn_name = \"a # b\" # x\n").unwrap();
+        assert_eq!(pairs, vec![("spawn_name".to_string(), "\"a # b\"".to_string())]);
+        assert_eq!(parse_flat_toml("bad = \"x\n").is_err(), false); // parsed raw; value checked later
+    }
 }

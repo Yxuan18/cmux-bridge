@@ -5,17 +5,22 @@
 //! session/cancel. session/new creates a new workspace in cmux running Claude
 //! Code; the bridge never spawns claude directly outside cmux.
 
-use crate::config::Config;
+use crate::config::{Config, ConfigStore};
 use crate::control::{self, CancelToken, Outcome};
 use crate::discovery::{self, LiveSession};
 use crate::messages;
 use crate::util::{ensure_state_dir, log_event, truncate_chars};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub const UNBOUND_SID: &str = "cmux-unbound";
 pub const VERSION: &str = "0.1.0";
@@ -25,7 +30,10 @@ pub const VERSION: &str = "0.1.0";
 /// keep the failure text for the next prompt, which is shown to the user.
 
 pub struct AcpServer {
-    cfg: Arc<Config>,
+    base: Arc<Config>,
+    cfg_store: Mutex<ConfigStore>,
+    bin_baseline: Option<BinaryStamp>,
+    bin_failed: Mutex<Option<BinaryStamp>>,
     out: Mutex<Box<dyn Write + Send>>,
     session_id: Mutex<String>,
     inflight: Mutex<HashMap<String, Arc<CancelToken>>>,
@@ -34,20 +42,143 @@ pub struct AcpServer {
     stop: AtomicBool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    len: u64,
+}
+
+fn binary_stamp(path: Option<&Path>) -> Option<BinaryStamp> {
+    let p = path?;
+    let md = fs::metadata(p).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    Some(BinaryStamp {
+        dev: md.dev(),
+        ino: md.ino(),
+        mtime_sec: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+        len: md.len(),
+    })
+}
+
+fn preflight_binary(path: &Path) -> Result<(), String> {
+    let argv = vec![path.to_string_lossy().into_owned(), "version".to_string()];
+    match crate::util::run(&argv, Some(5.0), None) {
+        Ok(cp) if cp.returncode == 0 => {
+            let v = cp.stdout.trim();
+            if v.is_empty() {
+                Err("新版本没有输出版本号".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        Ok(cp) => {
+            let detail: String = cp.stderr.trim().chars().take(120).collect();
+            Err(format!("退出码 {}: {}", cp.returncode, detail))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 impl AcpServer {
     pub fn new(cfg: Arc<Config>) -> AcpServer {
         AcpServer::with_writer(cfg, Box::new(io::stdout()))
     }
 
     pub fn with_writer(cfg: Arc<Config>, out: Box<dyn Write + Send>) -> AcpServer {
+        let mut store = ConfigStore::new((*cfg).clone());
+        if let Some(e) = store.take_error() {
+            log_event(&cfg, "config_file_invalid", json!({"detail": truncate_chars(&e, 200)}));
+        }
+        let first = store.current().clone();
+        let bin_baseline = binary_stamp(first.self_path.as_deref());
         AcpServer {
-            cfg,
+            base: cfg,
+            cfg_store: Mutex::new(store),
+            bin_baseline,
+            bin_failed: Mutex::new(None),
             out: Mutex::new(out),
             session_id: Mutex::new(String::new()),
             inflight: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
             spawn_error: Mutex::new(None),
             stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Refresh the bridge-owned config file and return (current, changed, error).
+    fn cfg_info(&self) -> (Arc<Config>, bool, Option<String>) {
+        let mut store = self.cfg_store.lock().unwrap_or_else(|e| e.into_inner());
+        let r = store.refresh();
+        if let Some(e) = &r.error {
+            log_event(
+                &self.base,
+                "config_reload_failed",
+                json!({"detail": truncate_chars(e, 200)}),
+            );
+        }
+        (Arc::new(store.current().clone()), r.changed, r.error)
+    }
+
+    fn cfg(&self) -> Arc<Config> {
+        self.cfg_info().0
+    }
+
+    fn binary_reload_ready(&self, cfg: &Config) -> Result<bool, String> {
+        let Some(path) = cfg.self_path.as_deref() else {
+            return Ok(false);
+        };
+        let Some(stamp) = binary_stamp(Some(path)) else {
+            return Ok(false);
+        };
+        if self.bin_baseline.as_ref() == Some(&stamp) {
+            return Ok(false);
+        }
+        {
+            let failed = self.bin_failed.lock().unwrap_or_else(|e| e.into_inner());
+            if failed.as_ref() == Some(&stamp) {
+                return Ok(false);
+            }
+        }
+        match preflight_binary(path) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                *self.bin_failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+                log_event(
+                    &self.base,
+                    "reload_preflight_failed",
+                    json!({"path": path.to_string_lossy(), "detail": truncate_chars(&e, 200)}),
+                );
+                Err(e)
+            }
+        }
+    }
+
+    fn request_exit(&self, reason: &str) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            log_event(
+                &self.base,
+                "acp_reload_exit",
+                json!({"reason": reason, "pid": std::process::id()}),
+            );
+        }
+    }
+
+    fn maybe_auto_reload(&self) {
+        if !self.inflight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let (cfg, _changed, cfg_err) = self.cfg_info();
+        if cfg_err.is_some() {
+            return;
+        }
+        if matches!(self.binary_reload_ready(&cfg), Ok(true)) {
+            self.request_exit("binary_changed");
         }
     }
 
@@ -101,7 +232,7 @@ impl AcpServer {
         let msg: Value = match serde_json::from_str(raw) {
             Ok(m) => m,
             Err(_) => {
-                log_event(&self.cfg, "acp_bad_json", json!({"bytes": raw.chars().count()}));
+                log_event(&self.base, "acp_bad_json", json!({"bytes": raw.chars().count()}));
                 return;
             }
         };
@@ -136,7 +267,7 @@ impl AcpServer {
             self.cancel(&sid);
             return;
         }
-        log_event(&self.cfg, "acp_notification", json!({"method": method}));
+        log_event(&self.base, "acp_notification", json!({"method": method}));
     }
 
     fn cancel(&self, sid: &str) {
@@ -147,9 +278,10 @@ impl AcpServer {
         if let Some(t) = token {
             t.set();
         }
-        let out = control::cancel(&self.cfg, sid);
+        let cfg = self.cfg();
+        let out = control::cancel(&cfg, sid);
         log_event(
-            &self.cfg,
+            &cfg,
             "acp_cancel",
             json!({"session": truncate_chars(sid, 8), "ok": out.ok, "code": out.code}),
         );
@@ -174,7 +306,8 @@ impl AcpServer {
             "session/resume" | "session/load" => self.handle_resume(&mid, params),
             "session/new" => {
                 let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
-                match discovery::spawn_session(&self.cfg, cwd) {
+                let cfg = self.cfg();
+                match discovery::spawn_session(&cfg, cwd) {
                     Ok(live) => {
                         let sid = live.session_id.clone();
                         *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
@@ -184,7 +317,7 @@ impl AcpServer {
                             .insert(sid.clone(), live);
                         *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         log_event(
-                            &self.cfg,
+                            &cfg,
                             "acp_new_spawned",
                             json!({"session": truncate_chars(&sid, 8)}),
                         );
@@ -192,7 +325,7 @@ impl AcpServer {
                     }
                     Err(e) => {
                         log_event(
-                            &self.cfg,
+                            &cfg,
                             "acp_new_failed",
                             json!({"detail": truncate_chars(&e.0, 200)}),
                         );
@@ -221,9 +354,10 @@ impl AcpServer {
 
     // ---- handlers --------------------------------------------------------
     fn handle_list(&self, mid: &Value) {
-        match discovery::list_live_sessions(&self.cfg, true) {
+        let cfg = self.cfg();
+        match discovery::list_live_sessions(&cfg, true) {
             Err(e) => {
-                log_event(&self.cfg, "acp_list_error", json!({"detail": truncate_chars(&e.0, 200)}));
+                log_event(&cfg, "acp_list_error", json!({"detail": truncate_chars(&e.0, 200)}));
                 self.reply_error(mid, -32000, &messages::list_unavailable(&e.0));
             }
             Ok(live) => {
@@ -238,7 +372,7 @@ impl AcpServer {
                         })
                     })
                     .collect();
-                log_event(&self.cfg, "acp_list", json!({"count": sessions.len()}));
+                log_event(&cfg, "acp_list", json!({"count": sessions.len()}));
                 self.reply_result(mid, json!({"sessions": sessions}));
             }
         }
@@ -254,7 +388,8 @@ impl AcpServer {
             self.reply_error(mid, -32602, "sessionId 无效");
             return;
         }
-        let live = match discovery::find_live(&self.cfg, sid) {
+        let cfg = self.cfg();
+        let live = match discovery::find_live(&cfg, sid) {
             Err(e) => {
                 self.reply_error(mid, -32000, &messages::list_unavailable(&e.0));
                 return;
@@ -274,7 +409,7 @@ impl AcpServer {
             .unwrap_or_else(|e| e.into_inner())
             .insert(sid.to_string(), live.clone());
         log_event(
-            &self.cfg,
+            &cfg,
             "acp_resume",
             json!({"session": truncate_chars(sid, 8), "surface": live.surface_id}),
         );
@@ -283,6 +418,7 @@ impl AcpServer {
 
     fn handle_prompt(&self, mid: Value, params: &Value) {
         let sid = self.sid_or_session(params);
+        let (cfg, cfg_changed, cfg_err) = self.cfg_info();
         let mut texts: Vec<String> = Vec::new();
         if let Some(Value::Array(arr)) = params.get("prompt") {
             for b in arr {
@@ -300,13 +436,18 @@ impl AcpServer {
         let joined = texts.join("\n");
         let text = strip_sender_prefix(joined.trim());
 
+        if text == "/reload" {
+            self.handle_reload(&mid, &sid, &cfg, cfg_changed, cfg_err);
+            return;
+        }
+
         if sid == UNBOUND_SID || !discovery::valid_uuid(&sid) {
             // Never falls through to control.submit: no session was chosen.
             let emit_sid = if sid.is_empty() { UNBOUND_SID.to_string() } else { sid.clone() };
             let spawn_err = self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
             let t = match spawn_err {
                 Some(msg) => msg,
-                None => onboarding_text(&self.cfg),
+                None => onboarding_text(&cfg),
             };
             self.emit_text(&emit_sid, &t);
             self.reply_result(&mid, json!({"stopReason": "end_turn"}));
@@ -319,7 +460,7 @@ impl AcpServer {
             } else {
                 None
             };
-            let out = control::read_recent(&self.cfg, &sid, n);
+            let out = control::read_recent(&cfg, &sid, n);
             let msg = if out.ok { out.text.clone() } else { format!("⚠️ {}", out.text) };
             self.emit_text(&sid, &msg);
             self.reply_result(&mid, json!({"stopReason": "end_turn"}));
@@ -338,11 +479,11 @@ impl AcpServer {
             .get(&sid)
             .cloned();
         let out: Outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            control::submit(&self.cfg, &sid, &text, Some(&cancel), hint.as_ref())
+            control::submit(&cfg, &sid, &text, Some(&cancel), hint.as_ref())
         })) {
             Ok(o) => o,
             Err(_) => {
-                log_event(&self.cfg, "acp_prompt_exception", json!({"error": "panic", "detail": ""}));
+                log_event(&cfg, "acp_prompt_exception", json!({"error": "panic", "detail": ""}));
                 Outcome {
                     ok: false,
                     code: "INTERNAL",
@@ -361,7 +502,7 @@ impl AcpServer {
         let stop = if out.ok { out.stop_reason } else { "end_turn" };
         self.reply_result(&mid, json!({"stopReason": stop}));
         log_event(
-            &self.cfg,
+            &cfg,
             "acp_prompt_done",
             json!({
                 "session": truncate_chars(&sid, 8),
@@ -370,6 +511,60 @@ impl AcpServer {
                 "reply_chars": out.text.chars().count()
             }),
         );
+        self.maybe_auto_reload();
+    }
+
+    fn handle_reload(
+        &self,
+        mid: &Value,
+        sid: &str,
+        cfg: &Config,
+        cfg_changed: bool,
+        cfg_err: Option<String>,
+    ) {
+        let emit_sid = if sid.is_empty() { UNBOUND_SID } else { sid };
+        if !self.inflight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            self.emit_text(emit_sid, "⚠️ 当前有回合进行中，请结束后再发 /reload。");
+            self.reply_result(mid, json!({"stopReason": "end_turn"}));
+            return;
+        }
+        if let Some(e) = cfg_err {
+            let msg = format!(
+                "⚠️ 配置文件无效，已保留上一份有效配置：{}",
+                truncate_chars(&e, 120)
+            );
+            self.emit_text(emit_sid, &msg);
+            self.reply_result(mid, json!({"stopReason": "end_turn"}));
+            return;
+        }
+        let bound = discovery::valid_uuid(sid);
+        let bin_ready = if bound {
+            match self.binary_reload_ready(cfg) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("⚠️ 新版本自检失败，继续使用当前进程：{}", truncate_chars(&e, 120));
+                    self.emit_text(emit_sid, &msg);
+                    self.reply_result(mid, json!({"stopReason": "end_turn"}));
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        let msg = if bin_ready {
+            "已准备重载，下一条消息生效。"
+        } else if cfg_changed {
+            "配置已重载，下一条消息生效。"
+        } else if bound {
+            "没有需要重载的变更。"
+        } else {
+            "当前未绑定会话，暂不执行二进制重载。"
+        };
+        self.emit_text(emit_sid, msg);
+        self.reply_result(mid, json!({"stopReason": "end_turn"}));
+        if bin_ready {
+            self.request_exit("manual_reload");
+        }
     }
 }
 
@@ -404,24 +599,47 @@ pub fn run_acp(cfg: &Config) -> i32 {
     let cfg = Arc::new(cfg.clone());
     let srv = Arc::new(AcpServer::new(cfg.clone()));
     log_event(&cfg, "acp_start", json!({"pid": std::process::id(), "cmux": cfg.cmux_bin}));
-    let stdin = io::stdin();
-    let mut lock = stdin.lock();
-    let mut buf: Vec<u8> = Vec::new();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader_cfg = cfg.clone();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match lock.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(buf.clone()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log_event(
+                        &reader_cfg,
+                        "acp_stdin_error",
+                        json!({"detail": truncate_chars(&e.to_string(), 200)}),
+                    );
+                    break;
+                }
+            }
+        }
+    });
     loop {
-        buf.clear();
-        match lock.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(buf) => {
                 let raw = String::from_utf8_lossy(&buf);
                 srv.feed_line(&raw);
                 if srv.stop.load(Ordering::Relaxed) {
                     break;
                 }
             }
-            Err(e) => {
-                log_event(&cfg, "acp_stdin_error", json!({"detail": truncate_chars(&e.to_string(), 200)}));
-                break;
+            Err(RecvTimeoutError::Timeout) => {
+                if srv.stop.load(Ordering::Relaxed) {
+                    break;
+                }
             }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     log_event(&cfg, "acp_exit", json!({}));
@@ -775,5 +993,100 @@ esac
         assert!(chunks[0].contains("中断"), "{:?}", chunks);
         let log = std::fs::read_to_string(h.dir.join("log")).unwrap();
         assert!(log.contains("send-key"), "{}", log);
+    }
+
+    fn reload_script(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        write_file(&p, "#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.1.0; fi\nexit 0\n");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn wait_for_id(buf: &Arc<Mutex<Vec<u8>>>, id: i64, timeout: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let msgs: Vec<Value> = {
+                let b = buf.lock().unwrap();
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect()
+            };
+            if msgs.iter().any(|m| m.get("id").and_then(Value::as_i64) == Some(id)) {
+                return msgs;
+            }
+            assert!(Instant::now() < deadline, "timeout waiting for id={}", id);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn reload_command_intercepted_without_submit() {
+        let h = harness(true, Some("PONG"));
+        h.req(30, "session/prompt", json!({"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]}));
+        let r = h.response(30, Duration::from_secs(2));
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        let chunks = h.chunks();
+        assert!(chunks.last().unwrap().contains("没有需要重载的变更"), "{:?}", chunks);
+        let log = std::fs::read_to_string(h.dir.join("log")).unwrap_or_default();
+        assert!(!log.contains("paste"), "{}", log);
+        assert!(!h.srv.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn reload_with_new_binary_requests_exit_and_preflight_blocks_broken_binary() {
+        let dir = temp_dir("cmux-bridge-rs-reload-");
+        let script = reload_script(&dir, "bridge");
+        let mut cfg = cfg_for(&dir);
+        cfg.self_path = Some(script.clone());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let srv = Arc::new(AcpServer::with_writer(Arc::new(cfg), Box::new(SharedBuf(buf.clone()))));
+        let newp = reload_script(&dir, "bridge.new");
+        std::fs::rename(&newp, &script).unwrap();
+        srv.feed_line(&json!({"jsonrpc": "2.0", "id": 31, "method": "session/prompt",
+            "params": {"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]}}).to_string());
+        let msgs = wait_for_id(&buf, 31, Duration::from_secs(2));
+        let texts: Vec<String> = msgs.iter()
+            .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+            .filter_map(|m| m.pointer("/params/update/content/text").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert!(texts.last().unwrap().contains("已准备重载"), "{:?}", texts);
+        assert!(srv.stop.load(Ordering::Relaxed));
+
+        // Broken new binary: preflight fails, no exit, clear warning.
+        let dir2 = temp_dir("cmux-bridge-rs-reload-bad-");
+        let script2 = reload_script(&dir2, "bridge");
+        let mut cfg2 = cfg_for(&dir2);
+        cfg2.self_path = Some(script2.clone());
+        let buf2 = Arc::new(Mutex::new(Vec::new()));
+        let srv2 = Arc::new(AcpServer::with_writer(Arc::new(cfg2), Box::new(SharedBuf(buf2.clone()))));
+        let bad = dir2.join("bridge.bad");
+        write_file(&bad, "#!/bin/sh\nexit 1\n");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&bad, &script2).unwrap();
+        srv2.feed_line(&json!({"jsonrpc": "2.0", "id": 32, "method": "session/prompt",
+            "params": {"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]}}).to_string());
+        let msgs2 = wait_for_id(&buf2, 32, Duration::from_secs(2));
+        let texts2: Vec<String> = msgs2.iter()
+            .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+            .filter_map(|m| m.pointer("/params/update/content/text").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert!(texts2.last().unwrap().contains("自检失败"), "{:?}", texts2);
+        assert!(!srv2.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn auto_reload_check_is_silent() {
+        let dir = temp_dir("cmux-bridge-rs-auto-reload-");
+        let script = reload_script(&dir, "bridge");
+        let mut cfg = cfg_for(&dir);
+        cfg.self_path = Some(script.clone());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let srv = Arc::new(AcpServer::with_writer(Arc::new(cfg), Box::new(SharedBuf(buf.clone()))));
+        let newp = reload_script(&dir, "bridge.new");
+        std::fs::rename(&newp, &script).unwrap();
+        srv.maybe_auto_reload();
+        assert!(srv.stop.load(Ordering::Relaxed));
+        assert!(buf.lock().unwrap().is_empty());
     }
 }

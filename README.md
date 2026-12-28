@@ -47,11 +47,31 @@ cc-connect --config ~/.cc-connect/config.toml           # 前台启动（或你�
 
 每个候选能力的第一性原理审查、拒绝/暂缓原因和新增能力的验收要求见 `CAPABILITIES.md`。拒绝开放的能力（权限模式、自动批准、宿主 shell/配置写入等）不提供开关。
 
+### 热重载（不重启 cc-connect）
+
+bridge 的可变配置也可以写在 `~/.config/cmux-bridge/config.toml`（可用 `CMUX_BRIDGE_CONFIG` 指定路径；显式置空则禁用文件），优先级 **文件 > 环境变量 > 默认值**，每次请求前按文件元数据重读。示例：
+
+```toml
+spawn_cwd = "/Users/xuan/SEC/chat"
+spawn_name = "新会话"
+spawn_command = "claude --dangerously-skip-permissions"
+spawn_timeout = 25
+spawn_poll = 0.25
+read_default = 5
+```
+
+允许的顶层 key：`spawn_cwd`、`spawn_name`、`spawn_command`、`spawn_timeout`、`spawn_poll`、`cs_timeout`、`ack_timeout`、`turn_timeout`、`hookless_poll`、`dedup_window`、`read_default`。未知 key、类型错误、非法值（如相对路径/不存在目录）会整份拒绝并保留上一份有效值；`spawn_cwd = ""` 清除覆盖（回退到 `session/new` 的 `params.cwd` 或默认值）。
+
+- **自动**：每轮正常回复结束后，bridge 检查自身二进制是否被替换；先对新文件执行 `version` 自检，通过则旧进程静默退出（退出码 0，不发任何“正在重启”消息）。cc-connect 的飞书连接不断，下一条消息自动拉起新 bridge，新进程通过 ACP `session/load` 接回原来的 cmux Claude Code 会话。
+- **手动**：飞书发精确的 `/reload`（不会被转发给 Claude；cc-connect 对未注册斜杠命令可能先回一句“不是 cc-connect 命令，已转发…”，自动重载没有这句）。无进行中回合、已绑定会话且新二进制自检通过时，回复“已准备重载，下一条消息生效。”并退出旧进程；只有配置变化时回复“配置已重载，下一条消息生效。”并保持进程；没有变化、有回合进行中、未绑定会话或新版本自检失败时只回复说明，不退出。
+- 首次启用这个能力需要先用一次现有方式（重启 cc-connect 或 `/new`）把带热重载的二进制装入运行中的 bridge；之后更新二进制和 bridge 自有配置都不需要重启 cc-connect。
+- cc-connect 自己的 `~/.cc-connect/config.toml`（平台凭据、`disabled_commands`、`admin_from` 等）不在此热重载范围，改动仍要重启 cc-connect。
+
 ## 行为边界（设计如此）
 
 - 提交前每次实时校验：会话还在 cmux、pid 活且是 claude、surface 在、`input_state` 的 `surface_id` 对得上。
 - 驱动已有会话时：输入框有草稿（Mac 端）→ 拒发；有确认对话框 → 拒发；普通 shell → 拒发。**从不用 `--force`**，不自动按键/不自动批准、不改已有会话的权限模式。
-- `/new` 新起的会话由固定 argv 调用 `cmux new-workspace` 创建（默认命令 `claude --dangerously-skip-permissions`，与用户手动执行的命令一致）；工作目录必须是绝对路径且已存在，默认生产值 `CMUX_BRIDGE_SPAWN_CWD=/Users/xuan/SEC/chat`。可用环境变量调整：`CMUX_BRIDGE_SPAWN_CWD`、`CMUX_BRIDGE_SPAWN_NAME`、`CMUX_BRIDGE_SPAWN_COMMAND`、`CMUX_BRIDGE_SPAWN_TIMEOUT`（默认 25 秒）、`CMUX_BRIDGE_SPAWN_POLL`（默认 0.25 秒）。
+- `/new` 新起的会话由固定 argv 调用 `cmux new-workspace` 创建（默认命令 `claude --dangerously-skip-permissions`，与用户手动执行的命令一致）；工作目录必须是绝对路径且已存在，默认生产值 `CMUX_BRIDGE_SPAWN_CWD=/Users/xuan/SEC/chat`。可用环境变量调整（`CMUX_BRIDGE_SPAWN_CWD`、`CMUX_BRIDGE_SPAWN_NAME`、`CMUX_BRIDGE_SPAWN_COMMAND`、`CMUX_BRIDGE_SPAWN_TIMEOUT`（默认 25 秒）、`CMUX_BRIDGE_SPAWN_POLL`（默认 0.25 秒）），也可以放在 bridge 自己的 `~/.config/cmux-bridge/config.toml`（文件优先；见“热重载”）。
 - 同一会话串行（flock）；30 秒内相同内容去重；失败不重试。
 - 等待回合是事件驱动：`cmux events` 流 + kqueue 监听 transcript 追加（标准库），无 2 秒轮询；只有 hook-less 会话（`input_state.lifecycle=unknown`）保留 2 秒 `input_state` 复查用于发现对话框。
 - prompt 经 stdin 传给 `cmux paste --submit -`，不进进程表，单条上限 15 MiB。
@@ -62,7 +82,7 @@ cc-connect --config ~/.cc-connect/config.toml           # 前台启动（或你�
 
 ```bash
 cd /Users/xuan/SEC/chat/cmux-bridge
-.venv/bin/python -m unittest discover -s tests      # 89 个 Python 测试（含 Rust 黑盒/差分）
+.venv/bin/python -m unittest discover -s tests      # 97 个 Python 测试（含 Rust 黑盒/差分）
 .venv/bin/python -m cmux_bridge.cli list            # 只读：看当前能接管的会话（Python 版）
 .venv/bin/python -m cmux_bridge.cli version
 bin/cmux-bridge list                                # 只读：同一列表（Rust 版）
@@ -70,7 +90,7 @@ bin/cmux-bridge version
 
 # Rust 运行时（默认生产二进制；设计/对等测试/测量见 RUST_PORT.md）
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --manifest-path rust/Cargo.toml          # 64 个单测
+cargo test --manifest-path rust/Cargo.toml          # 69 个单测
 cargo build --release --manifest-path rust/Cargo.toml
 cp rust/target/release/cmux-bridge bin/cmux-bridge
 ```
@@ -81,6 +101,6 @@ Python 侧只依赖标准库（>=3.11），`.venv` 由 `uv sync` 创建；Rust �
 
 - 回复以 `⚠️ ` 开头 = 未发送或本轮未完成，文字说明原因（草稿 / 对话框 / 运行中 / 目标已退出 / cmux 不可用 / 超时 / 无确认 / 超时无文本）。
 - cc-connect 日志里搜 `acp:` 看协议层错误；`bridge.log` 看详细事件。
-- 状态目录 `~/.local/state/cmux-bridge/`（`locks/`、`recent.json`、`journal.jsonl`、`bridge.log`）可整个删除重置。
+- 状态目录 `~/.local/state/cmux-bridge/`（`locks/`、`recent.json`、`journal.jsonl`、`bridge.log`）可整个删除重置；桥配置文件在 `~/.config/cmux-bridge/config.toml`（`bridge.log` 的 `config_reload_failed` / `reload_preflight_failed` / `acp_reload_exit` 记录热重载结果）。
 - 错误码清单见 `IMPLEMENTATION_PLAN.md` §5。
 - `/new` 起不来：确认 Mac 上 cmux 在运行、`CMUX_BRIDGE_SPAWN_CWD` 是已存在的绝对路径且已信任（`~/.claude.json` 的 `hasTrustDialogAccepted`），并看新工作区有没有停在确认框；处理后重新发 `/new`。

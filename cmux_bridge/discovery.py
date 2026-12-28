@@ -311,6 +311,7 @@ def _resolve_spawn_cwd(params_cwd: str) -> str:
 def spawn_session(params_cwd: str = "") -> LiveSession:
     """Create a new cmux workspace running Claude Code and wait for its session
     to show up as a live, idle session. Used by ACP session/new (Feishu /new)."""
+    config.refresh()
     cwd = _resolve_spawn_cwd(params_cwd)
     before = {s.session_id for s in list_live_sessions(with_state=False)}
     argv = [

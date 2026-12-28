@@ -174,6 +174,7 @@ class Env:
         env["FAKE_EVENTS_SLEEP"] = "30"
         env["CMUX_BRIDGE_CMUX_BIN"] = str(self.script)
         env["CMUX_BRIDGE_STATE_DIR"] = str(self.dir / "state")
+        env["CMUX_BRIDGE_CONFIG"] = ""
         env["PYTHONPATH"] = str(ROOT)
         if append_line:
             env["FAKE_APPEND_PATH"] = str(self.transcript)

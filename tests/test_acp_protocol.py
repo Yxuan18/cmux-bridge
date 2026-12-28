@@ -41,7 +41,17 @@ def _live(sid=SID, name="chat", state_str="等待输入"):
 class AcpTests(unittest.TestCase):
     def setUp(self):
         self._old_state = config.STATE_DIR
+        self._old_cfg_file = config.CONFIG_FILE
+        self._old_self_path = config.SELF_PATH
+        self._old_base = dict(config._BASE)
+        self._old_attrs = {k: getattr(config, k) for k in config._ATTRS}
+        self._old_stamp = config._last_stamp
+        self._old_error = config._last_error
         config.STATE_DIR = Path(tempfile.mkdtemp(prefix="cmux-bridge-test-"))
+        config.CONFIG_FILE = None
+        config.SELF_PATH = None
+        config._last_stamp = None
+        config._last_error = None
         self.srv = acp_server.AcpServer()
         self.sent = []
         self.srv._send = lambda obj: self.sent.append(obj)
@@ -55,6 +65,13 @@ class AcpTests(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         config.STATE_DIR = self._old_state
+        config.CONFIG_FILE = self._old_cfg_file
+        config.SELF_PATH = self._old_self_path
+        config._BASE = self._old_base
+        for k, v in self._old_attrs.items():
+            setattr(config, k, v)
+        config._last_stamp = self._old_stamp
+        config._last_error = self._old_error
 
     def _patch(self, target, value):
         p = mock.patch(target, value)
@@ -276,6 +293,94 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(called, [])
         chunks = [m for m in self.sent if m.get("method") == "session/update"]
         self.assertIn("/list", chunks[-1]["params"]["update"]["content"]["text"])
+
+
+    def test_reload_command_intercepted_without_submit(self):
+        called = []
+        self._patch("cmux_bridge.acp_server.control.submit", lambda *a, **k: called.append(1))
+        self._req(60, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]})
+        r = self._response(60)
+        self.assertEqual(r["result"]["stopReason"], "end_turn")
+        self.assertEqual(called, [])
+        chunks = [m for m in self.sent if m.get("method") == "session/update"]
+        self.assertIn("没有需要重载的变更", chunks[-1]["params"]["update"]["content"]["text"])
+        self.assertFalse(self.srv._stop)
+
+    def test_reload_config_only_does_not_exit(self):
+        import os as _os
+
+        d = Path(tempfile.mkdtemp(prefix="cmux-bridge-cfg-"))
+        cfg_path = d / "config.toml"
+        cfg_path.write_text('spawn_name = "config-new-name"\n', encoding="utf-8")
+        config.CONFIG_FILE = cfg_path
+        config._last_stamp = None
+        config._last_error = None
+        try:
+            self._req(61, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]})
+            r = self._response(61)
+            self.assertEqual(r["result"]["stopReason"], "end_turn")
+            chunks = [m for m in self.sent if m.get("method") == "session/update"]
+            text = chunks[-1]["params"]["update"]["content"]["text"]
+            self.assertIn("配置已重载", text)
+            self.assertEqual(config.SPAWN_NAME, "config-new-name")
+            self.assertFalse(self.srv._stop)
+        finally:
+            config.CONFIG_FILE = None
+
+    def test_reload_new_binary_requests_exit(self):
+        import os as _os
+        import stat as _stat
+
+        d = Path(tempfile.mkdtemp(prefix="cmux-bridge-bin-"))
+        script = d / "bridge"
+        script.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.1.0; fi\nexit 0\n", encoding="utf-8")
+        _os.chmod(script, 0o755)
+        config.SELF_PATH = str(script)
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        new = d / "bridge.new"
+        new.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.1.0; fi\nexit 0\n", encoding="utf-8")
+        _os.chmod(new, 0o755)
+        _os.replace(new, script)
+        srv.feed_line(json.dumps({
+            "jsonrpc": "2.0", "id": 62, "method": "session/prompt",
+            "params": {"sessionId": SID, "prompt": [{"type": "text", "text": "/reload"}]},
+        }))
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not any(m.get("id") == 62 for m in sent):
+            time.sleep(0.01)
+        self.assertTrue(any(m.get("id") == 62 for m in sent), sent)
+        chunks = [m for m in sent if m.get("method") == "session/update"]
+        self.assertIn("已准备重载", chunks[-1]["params"]["update"]["content"]["text"])
+        self.assertTrue(srv._stop)
+
+    def test_auto_reload_after_prompt_is_silent(self):
+        import os as _os
+
+        d = Path(tempfile.mkdtemp(prefix="cmux-bridge-bin-"))
+        script = d / "bridge"
+        script.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.1.0; fi\nexit 0\n", encoding="utf-8")
+        _os.chmod(script, 0o755)
+        config.SELF_PATH = str(script)
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        self._patch("cmux_bridge.acp_server.control.submit", lambda *a, **k: control.Outcome(True, "OK", "PONG"))
+        new = d / "bridge.new"
+        new.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.1.0; fi\nexit 0\n", encoding="utf-8")
+        _os.chmod(new, 0o755)
+        _os.replace(new, script)
+        srv.feed_line(json.dumps({
+            "jsonrpc": "2.0", "id": 63, "method": "session/prompt",
+            "params": {"sessionId": SID, "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        deadline = time.time() + 2.0
+        while time.time() < deadline and srv._stop is False:
+            time.sleep(0.01)
+        self.assertTrue(srv._stop)
+        chunks = [m for m in sent if m.get("method") == "session/update"]
+        self.assertEqual(chunks[-1]["params"]["update"]["content"]["text"], "PONG")
 
 
 if __name__ == "__main__":
