@@ -10,6 +10,9 @@ use crate::config::Config;
 use crate::util::{local_iso, now_secs, py_float_str, run, RunError};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct CmuxError(pub String);
@@ -54,8 +57,31 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    fn with_recent(&self, base: String, budget: usize) -> String {
+        // cc-connect renders session/list titles in Feishu list cards and
+        // truncates them at 40 runes; keep the recent-task hint within that.
+        let used = base.chars().count();
+        if used + 3 >= budget || self.transcript_path.is_empty() {
+            return base;
+        }
+        let remaining = budget - used - 3;
+        if remaining < 4 {
+            return base;
+        }
+        let rec = crate::transcript::recent_task(&self.transcript_path, remaining);
+        if rec.is_empty() {
+            base
+        } else {
+            format!("{} · {}", base, rec)
+        }
+    }
+
     pub fn title(&self) -> String {
-        format!("{} · {}", self.name, state_label(&self.state))
+        self.with_recent(format!("{} · {}", self.name, state_label(&self.state)), 40)
+    }
+
+    pub fn label(&self) -> String {
+        self.with_recent(self.name.clone(), 32)
     }
 }
 
@@ -439,6 +465,99 @@ pub fn list_live_sessions(cfg: &Config, with_state: bool) -> Result<Vec<LiveSess
         (a.cwd.as_str(), a.surface_id.as_str()).cmp(&(b.cwd.as_str(), b.surface_id.as_str()))
     });
     Ok(out)
+}
+
+fn resolve_spawn_cwd(cfg: &Config, params_cwd: &str) -> Result<String, CmuxError> {
+    let raw = match cfg.spawn_cwd.as_deref() {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => params_cwd.trim().to_string(),
+    };
+    if raw.is_empty() {
+        return Err(CmuxError("new session: cwd is empty".to_string()));
+    }
+    let p = Path::new(&raw);
+    if !p.is_absolute() {
+        return Err(CmuxError(format!("new session: cwd must be absolute: {}", raw)));
+    }
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => Ok(raw),
+        _ => Err(CmuxError(format!("new session: cwd is not a directory: {}", raw))),
+    }
+}
+
+/// Create a new cmux workspace running Claude Code and wait for its session to
+/// show up as a live, idle session. Used by ACP session/new (Feishu /new).
+pub fn spawn_session(cfg: &Config, params_cwd: &str) -> Result<LiveSession, CmuxError> {
+    let cwd = resolve_spawn_cwd(cfg, params_cwd)?;
+    let before: HashSet<String> = list_live_sessions(cfg, false)?
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    let argv: Vec<String> = vec![
+        cfg.cmux_bin.clone(),
+        "new-workspace".to_string(),
+        "--name".to_string(),
+        cfg.spawn_name.clone(),
+        "--cwd".to_string(),
+        cwd.clone(),
+        "--command".to_string(),
+        cfg.spawn_command.clone(),
+    ];
+    let cp = match run(&argv, Some(cfg.cs_timeout), None) {
+        Ok(cp) => cp,
+        Err(RunError::Timeout(tt)) => {
+            return Err(CmuxError(format!(
+                "cmux new-workspace: timed out after {}s",
+                py_float_str(tt)
+            )))
+        }
+        Err(RunError::Io(e)) => return Err(CmuxError(format!("cmux new-workspace: {}", e))),
+    };
+    if cp.returncode != 0 {
+        let combined = if !cp.stderr.is_empty() { cp.stderr.as_str() } else { cp.stdout.as_str() };
+        let first = combined.trim().lines().next().unwrap_or("");
+        return Err(CmuxError(format!(
+            "cmux new-workspace rc={}: {}",
+            cp.returncode, first
+        )));
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(cfg.spawn_timeout.max(0.0));
+    let poll = Duration::from_secs_f64(cfg.spawn_poll.max(0.01));
+    let mut found: Option<LiveSession> = None;
+    let mut last_err: Option<String> = None;
+    loop {
+        match list_live_sessions(cfg, true) {
+            Ok(live) => {
+                let mut new: Vec<LiveSession> =
+                    live.into_iter().filter(|s| !before.contains(&s.session_id)).collect();
+                if let Some(pos) = new.iter().position(|s| s.cwd == cwd) {
+                    found = Some(new.swap_remove(pos));
+                } else if !new.is_empty() {
+                    found = Some(new.remove(0));
+                }
+                if let Some(s) = &found {
+                    if s.state == "等待输入" {
+                        return Ok(s.clone());
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e.0),
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(poll);
+    }
+    if let Some(s) = found {
+        return Ok(s);
+    }
+    if let Some(err) = last_err {
+        return Err(CmuxError(err));
+    }
+    Err(CmuxError(format!(
+        "new session did not appear within {}s",
+        py_float_str(cfg.spawn_timeout)
+    )))
 }
 
 /// Cheap re-check of an already resolved session. None means "hint stale,

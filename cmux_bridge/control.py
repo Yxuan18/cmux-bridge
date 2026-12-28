@@ -367,7 +367,11 @@ def read_recent(session_id: str, n: int | None = None) -> Outcome:
     live = lk.live
     if not live.transcript_path:
         return Outcome(False, "STATE_UNKNOWN", messages.read_no_path(live.name))
-    shown, txt = transcript.summary_with_count(live.transcript_path, n or config.READ_DEFAULT)
+    requested = n or config.READ_DEFAULT
+    shown, txt = transcript.summary_with_count(live.transcript_path, requested)
     if not shown or txt == transcript.EMPTY_SUMMARY:
         return Outcome(True, "OK", messages.read_empty(live.name))
-    return Outcome(True, "OK", messages.read_header(live.name, shown) + "\n" + txt)
+    out = messages.read_header(live.name, shown) + "\n" + txt
+    if shown >= requested and requested <= config.READ_DEFAULT:
+        out += "\n\n" + messages.read_more_hint()
+    return Outcome(True, "OK", out)

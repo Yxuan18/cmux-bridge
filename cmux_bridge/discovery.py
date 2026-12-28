@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
-from . import config
+from . import config, transcript
 from .util import run
 
 _UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
@@ -56,9 +56,22 @@ class LiveSession:
     transcript_path: str
     hook_lifecycle: str = ""
 
+    def _with_recent(self, base: str, budget: int) -> str:
+        # cc-connect renders session/list titles in Feishu list cards and
+        # truncates them at 40 runes; keep the recent-task hint within that.
+        remaining = budget - len(base) - 3
+        if remaining < 4 or not self.transcript_path:
+            return base
+        rec = transcript.recent_task(self.transcript_path, remaining)
+        return f"{base} · {rec}" if rec else base
+
     @property
     def title(self) -> str:
-        return f"{self.name} · {state_label(self.state)}"
+        return self._with_recent(f"{self.name} · {state_label(self.state)}", 40)
+
+    @property
+    def label(self) -> str:
+        return self._with_recent(self.name, 32)
 
 
 @dataclass(frozen=True)
@@ -282,6 +295,69 @@ def list_live_sessions(*, with_state: bool = True) -> list[LiveSession]:
         out.append(_record_to_live(rec, ist))
     out.sort(key=lambda s: (s.cwd, s.surface_id))
     return out
+
+
+def _resolve_spawn_cwd(params_cwd: str) -> str:
+    raw = (config.SPAWN_CWD or params_cwd or "").strip()
+    if not raw:
+        raise CmuxError("new session: cwd is empty")
+    if not os.path.isabs(raw):
+        raise CmuxError(f"new session: cwd must be absolute: {raw}")
+    if not os.path.isdir(raw):
+        raise CmuxError(f"new session: cwd is not a directory: {raw}")
+    return raw
+
+
+def spawn_session(params_cwd: str = "") -> LiveSession:
+    """Create a new cmux workspace running Claude Code and wait for its session
+    to show up as a live, idle session. Used by ACP session/new (Feishu /new)."""
+    cwd = _resolve_spawn_cwd(params_cwd)
+    before = {s.session_id for s in list_live_sessions(with_state=False)}
+    argv = [
+        config.CMUX_BIN,
+        "new-workspace",
+        "--name",
+        config.SPAWN_NAME,
+        "--cwd",
+        cwd,
+        "--command",
+        config.SPAWN_COMMAND,
+    ]
+    try:
+        cp = run(argv, timeout=config.CS_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise CmuxError(f"cmux new-workspace: timed out after {e.timeout}s") from e
+    except OSError as e:
+        raise CmuxError(f"cmux new-workspace: {e}") from e
+    if cp.returncode != 0:
+        err = (cp.stderr or cp.stdout or "").strip().splitlines()
+        raise CmuxError(f"cmux new-workspace rc={cp.returncode}: {err[0] if err else ''}")
+    deadline = time.monotonic() + max(0.0, config.SPAWN_TIMEOUT)
+    poll = max(0.01, config.SPAWN_POLL)
+    found: LiveSession | None = None
+    last_err: str | None = None
+    while True:
+        try:
+            live = list_live_sessions()
+        except CmuxError as e:
+            last_err = str(e)
+        else:
+            new = [s for s in live if s.session_id not in before]
+            matches = [s for s in new if s.cwd == cwd]
+            if matches:
+                found = matches[0]
+            elif new:
+                found = new[0]
+            if found is not None and found.state == "等待输入":
+                return found
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll)
+    if found is not None:
+        return found
+    if last_err is not None:
+        raise CmuxError(last_err)
+    raise CmuxError(f"new session did not appear within {config.SPAWN_TIMEOUT:g}s")
 
 
 def _revalidate(live: LiveSession) -> Lookup | None:

@@ -26,6 +26,8 @@ SID = "11111111-2222-3333-4444-555555555555"
 SFACE = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
 SID2 = "22222222-2222-3333-4444-555555555555"
 SFACE2 = "BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+SID3 = "33333333-2222-3333-4444-555555555555"
+SFACE3 = "CCCCCCCC-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
 
 _FAKE_CMUX = r'''#!{python}
 import json, os, sys, time
@@ -44,6 +46,37 @@ if cmd == "sessions":
         sys.exit(0)
     sys.stderr.write("Error: cmux socket down\n")
     sys.exit(1)
+if cmd == "new-workspace":
+    args = argv[1:]
+    def opt(name):
+        i = args.index(name) if name in args else -1
+        return args[i + 1] if i >= 0 and i + 1 < len(args) else ""
+    cwd = opt("--cwd")
+    command = opt("--command")
+    if not cwd or not os.path.isdir(cwd) or not command:
+        sys.stderr.write("Error: bad new-workspace args\n")
+        sys.exit(2)
+    sp = os.path.join(d, "sessions.json")
+    data = json.loads(open(sp, encoding="utf-8").read())
+    sessions = data.get("sessions") or []
+    if not sessions:
+        sys.stderr.write("Error: no seed session for new-workspace\n")
+        sys.exit(3)
+    pid = sessions[0].get("pid")
+    transcript = sessions[0].get("transcript_path") or os.path.join(d, "transcript.jsonl")
+    sessions = [s for s in sessions if s.get("session_id") != "{sid3}"]
+    sessions.append({{"agent": "claude", "active_for_surface": True,
+                      "session_id": "{sid3}", "surface_id": "{sface3}",
+                      "workspace_id": "W2", "cwd": cwd, "pid": pid,
+                      "agent_lifecycle": "idle", "updated_at_unix": 1798350001.0,
+                      "transcript_path": transcript}})
+    open(sp, "w", encoding="utf-8").write(json.dumps({{"sessions": sessions}}, ensure_ascii=False))
+    states_p = os.path.join(d, "states.json")
+    states = json.loads(open(states_p, encoding="utf-8").read())
+    states["{sface3}"] = {{"surface_id": "{sface3}", "state": "empty", "lifecycle": "idle", "agent": True}}
+    open(states_p, "w", encoding="utf-8").write(json.dumps(states, ensure_ascii=False))
+    sys.stdout.write("OK workspace:1000020015\n")
+    sys.exit(0)
 if cmd == "rpc":
     params = json.loads(argv[2]) if len(argv) > 2 else {{}}
     states = json.loads(open(os.path.join(d, "states.json"), encoding="utf-8").read())
@@ -99,7 +132,7 @@ class Env:
     def __init__(self, dir_, argv, extra_env=None):
         self.dir = Path(dir_)
         self.script = self.dir / "cmux"
-        self.script.write_text(_FAKE_CMUX.format(python=PY), encoding="utf-8")
+        self.script.write_text(_FAKE_CMUX.format(python=PY, sid3=SID3, sface3=SFACE3), encoding="utf-8")
         os.chmod(self.script, 0o755)
         self.transcript = self.dir / "transcript.jsonl"
         self.transcript.write_text("", encoding="utf-8")
@@ -289,14 +322,45 @@ class RustBlackBox(unittest.TestCase):
     def test_unbound_onboarding_never_submits(self):
         self.env.add_session()
         e = self._start()
-        r, _ = e.request(1, "session/new", {"cwd": "/tmp"})
-        self.assertEqual(r["result"]["sessionId"], "cmux-unbound")
         r, msgs = e.request(2, "session/prompt",
                             {"sessionId": "cmux-unbound", "prompt": [{"type": "text", "text": "hi"}]})
         self.assertEqual(r["result"]["stopReason"], "end_turn")
         chunks = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"]
         self.assertIn("/switch", chunks[-1])
+        self.assertIn("/new", chunks[-1])
         self.assertIn("1. chat", chunks[-1])
+        self.assertNotIn("paste", e.cmds())
+
+    def test_new_session_spawns_workspace_and_prompts_it(self):
+        self.env.add_session()
+        e = self._start(append_line=_assistant("PONG"))
+        r, _ = e.request(1, "session/new", {"cwd": "/tmp"})
+        self.assertEqual(r["result"]["sessionId"], SID3)
+        spawn = [c for c in e.calls() if c["argv"][0] == "new-workspace"]
+        self.assertEqual(len(spawn), 1)
+        self.assertEqual(
+            spawn[0]["argv"],
+            ["new-workspace", "--name", "新会话", "--cwd", "/tmp",
+             "--command", "claude --dangerously-skip-permissions"],
+        )
+        r, msgs = e.request(2, "session/prompt",
+                            {"sessionId": SID3, "prompt": [{"type": "text", "text": "hi"}]})
+        self.assertEqual(r["result"]["stopReason"], "end_turn")
+        chunks = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"]
+        self.assertEqual(chunks, ["PONG"])
+        self.assertEqual([c["stdin"] for c in e.calls() if c["argv"][0] == "paste"], ["hi"])
+
+    def test_new_session_failure_reports_guidance_without_submit(self):
+        self.env.add_session()
+        e = self._start()
+        r, _ = e.request(1, "session/new", {"cwd": "/nonexistent/cmux-bridge-no-such-dir"})
+        self.assertEqual(r["result"]["sessionId"], "cmux-unbound")
+        r, msgs = e.request(2, "session/prompt",
+                            {"sessionId": "cmux-unbound", "prompt": [{"type": "text", "text": "hi"}]})
+        self.assertEqual(r["result"]["stopReason"], "end_turn")
+        chunks = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"]
+        self.assertIn("新会话没有起来", chunks[-1])
+        self.assertNotIn("new-workspace", e.cmds())
         self.assertNotIn("paste", e.cmds())
 
     def test_prompt_roundtrip_sender_prefix_read_and_duplicate(self):

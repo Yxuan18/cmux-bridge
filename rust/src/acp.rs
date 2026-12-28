@@ -2,7 +2,8 @@
 //!
 //! cc-connect runs this as `type = "acp"` agent. It exposes live cmux Claude Code
 //! sessions via session/list and drives an existing session via session/prompt,
-//! session/cancel. It never creates a new Claude Code process.
+//! session/cancel. session/new creates a new workspace in cmux running Claude
+//! Code; the bridge never spawns claude directly outside cmux.
 
 use crate::config::Config;
 use crate::control::{self, CancelToken, Outcome};
@@ -19,10 +20,9 @@ use std::thread;
 pub const UNBOUND_SID: &str = "cmux-unbound";
 pub const VERSION: &str = "0.1.0";
 
-/// session/new must not create a Claude Code process. Instead of erroring (which
-/// cc-connect surfaces only as "启动 Agent 会话失败" in the chat, hiding the
-/// reason), return this placeholder id: any prompt sent to it answers with
-/// guidance text and never reaches a real session.
+/// If spawning a new session fails, cc-connect would only show
+/// "启动 Agent 会话失败" in the chat. Return this placeholder id instead and
+/// keep the failure text for the next prompt, which is shown to the user.
 
 pub struct AcpServer {
     cfg: Arc<Config>,
@@ -30,6 +30,7 @@ pub struct AcpServer {
     session_id: Mutex<String>,
     inflight: Mutex<HashMap<String, Arc<CancelToken>>>,
     hints: Mutex<HashMap<String, LiveSession>>,
+    spawn_error: Mutex<Option<String>>,
     stop: AtomicBool,
 }
 
@@ -45,6 +46,7 @@ impl AcpServer {
             session_id: Mutex::new(String::new()),
             inflight: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
+            spawn_error: Mutex::new(None),
             stop: AtomicBool::new(false),
         }
     }
@@ -171,9 +173,36 @@ impl AcpServer {
             "session/list" => self.handle_list(&mid),
             "session/resume" | "session/load" => self.handle_resume(&mid, params),
             "session/new" => {
-                *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = UNBOUND_SID.to_string();
-                log_event(&self.cfg, "acp_new_unbound", json!({}));
-                self.reply_result(&mid, json!({"sessionId": UNBOUND_SID}));
+                let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+                match discovery::spawn_session(&self.cfg, cwd) {
+                    Ok(live) => {
+                        let sid = live.session_id.clone();
+                        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
+                        self.hints
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(sid.clone(), live);
+                        *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        log_event(
+                            &self.cfg,
+                            "acp_new_spawned",
+                            json!({"session": truncate_chars(&sid, 8)}),
+                        );
+                        self.reply_result(&mid, json!({"sessionId": sid}));
+                    }
+                    Err(e) => {
+                        log_event(
+                            &self.cfg,
+                            "acp_new_failed",
+                            json!({"detail": truncate_chars(&e.0, 200)}),
+                        );
+                        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                            UNBOUND_SID.to_string();
+                        *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(messages::new_session_failed());
+                        self.reply_result(&mid, json!({"sessionId": UNBOUND_SID}));
+                    }
+                }
             }
             "session/prompt" => {
                 let srv = self.clone();
@@ -274,7 +303,11 @@ impl AcpServer {
         if sid == UNBOUND_SID || !discovery::valid_uuid(&sid) {
             // Never falls through to control.submit: no session was chosen.
             let emit_sid = if sid.is_empty() { UNBOUND_SID.to_string() } else { sid.clone() };
-            let t = onboarding_text(&self.cfg);
+            let spawn_err = self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let t = match spawn_err {
+                Some(msg) => msg,
+                None => onboarding_text(&self.cfg),
+            };
             self.emit_text(&emit_sid, &t);
             self.reply_result(&mid, json!({"stopReason": "end_turn"}));
             return;
@@ -356,7 +389,7 @@ fn onboarding_text(cfg: &Config) -> String {
     match discovery::list_live_sessions(cfg, true) {
         Ok(live) => {
             let pairs: Vec<(String, String)> =
-                live.iter().map(|s| (s.name.clone(), s.state.clone())).collect();
+                live.iter().map(|s| (s.label(), s.state.clone())).collect();
             messages::onboarding(Some(&pairs), "")
         }
         Err(e) => {
@@ -593,24 +626,28 @@ esac
     }
 
     #[test]
-    fn session_new_returns_unbound_placeholder() {
+    fn session_new_failure_returns_unbound_placeholder() {
         let h = harness(false, None);
-        h.req(4, "session/new", json!({"cwd": "/tmp", "mcpServers": []}));
+        h.req(4, "session/new", json!({"cwd": "/nonexistent/cmux-bridge-new-session", "mcpServers": []}));
         let r = h.response(4, Duration::from_secs(2));
         assert!(r.get("error").is_none());
         assert_eq!(r["result"]["sessionId"], UNBOUND_SID);
+        h.req(40, "session/prompt", json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "hi"}]}));
+        let r = h.response(40, Duration::from_secs(2));
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        let chunks = h.chunks();
+        assert!(chunks.last().unwrap().contains("新会话没有起来"), "{:?}", chunks);
     }
 
     #[test]
     fn prompt_on_unbound_returns_guidance_without_submit() {
         let h = harness(true, None);
-        h.req(41, "session/new", json!({"cwd": "/tmp"}));
-        h.response(41, Duration::from_secs(2));
         h.req(42, "session/prompt", json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "hi"}]}));
         let r = h.response(42, Duration::from_secs(2));
         assert_eq!(r["result"]["stopReason"], "end_turn");
         let chunks = h.chunks();
         assert!(chunks.last().unwrap().contains("/switch"), "{:?}", chunks);
+        assert!(chunks.last().unwrap().contains("/new"), "{:?}", chunks);
         let log = std::fs::read_to_string(h.dir.join("log")).unwrap_or_default();
         assert!(!log.contains("paste"), "{}", log);
     }

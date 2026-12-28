@@ -36,4 +36,14 @@ HOOKLESS_POLL = float(os.environ.get("CMUX_BRIDGE_HOOKLESS_POLL", "2"))
 # Same prompt to the same session inside this window is treated as a duplicate.
 DEDUP_WINDOW = float(os.environ.get("CMUX_BRIDGE_DEDUP_WINDOW", "30"))
 # How many recent transcript entries /read returns by default.
-READ_DEFAULT = int(os.environ.get("CMUX_BRIDGE_READ_DEFAULT", "8"))
+READ_DEFAULT = int(os.environ.get("CMUX_BRIDGE_READ_DEFAULT", "5"))
+# Working directory for sessions created by ACP session/new (falls back to params.cwd).
+SPAWN_CWD = os.environ.get("CMUX_BRIDGE_SPAWN_CWD", "").strip() or None
+# Workspace name passed to `cmux new-workspace --name`.
+SPAWN_NAME = os.environ.get("CMUX_BRIDGE_SPAWN_NAME", "").strip() or "新会话"
+# Command passed to `cmux new-workspace --command`.
+SPAWN_COMMAND = os.environ.get("CMUX_BRIDGE_SPAWN_COMMAND", "").strip() or "claude --dangerously-skip-permissions"
+# How long to wait for the new Claude Code session to appear and become idle.
+SPAWN_TIMEOUT = float(os.environ.get("CMUX_BRIDGE_SPAWN_TIMEOUT", "25"))
+# Poll interval while waiting for the new session.
+SPAWN_POLL = float(os.environ.get("CMUX_BRIDGE_SPAWN_POLL", "0.25"))

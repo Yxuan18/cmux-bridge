@@ -14,6 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 pub const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 pub const CHUNK: usize = 64 * 1024;
+const RECENT_TASK_MAX_BYTES: u64 = 256 * 1024;
 
 pub const EMPTY_SUMMARY: &str = "（最近没有可显示的对话记录）";
 
@@ -347,6 +348,34 @@ pub fn last_user_text(path: &str) -> String {
         if let Some(txt) = user_candidate(&entry) {
             return txt;
         }
+    }
+    String::new()
+}
+
+/// Short one-line hint from the last real user prompt, for the session list.
+/// Bounded to the transcript tail (256 KiB) so /list stays cheap; returns ""
+/// when nothing suitable is found.
+pub fn recent_task(path: &str, max_chars: usize) -> String {
+    if path.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    for entry in ReverseRecords::new(path, CHUNK, RECENT_TASK_MAX_BYTES) {
+        let Some(txt) = user_candidate(&entry) else { continue };
+        if txt.starts_with("[Image:") || txt.starts_with("[File:") {
+            continue;
+        }
+        let txt = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if txt.is_empty() {
+            continue;
+        }
+        if txt.chars().count() > max_chars {
+            if max_chars == 1 {
+                return "…".to_string();
+            }
+            let prefix: String = txt.chars().take(max_chars - 1).collect();
+            return format!("{}…", prefix.trim_end());
+        }
+        return txt;
     }
     String::new()
 }

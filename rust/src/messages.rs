@@ -23,16 +23,16 @@ fn q(name: &str) -> String {
 /// sessions: [(name, state), ...] in the same order as /list (1-based).
 pub fn onboarding(sessions: Option<&[(String, String)]>, error: &str) -> String {
     if !error.is_empty() {
-        return "👋 还没有选择会话，也读不到 cmux 的会话列表（cmux 可能没在运行）。\n在 Mac 上确认 cmux 开着，然后发 /list。".to_string();
+        return "👋 还没有选择会话，也读不到 cmux 的会话列表（cmux 可能没在运行）。\n在 Mac 上确认 cmux 开着，然后发 /list 或 /new。".to_string();
     }
     let sessions = match sessions {
         Some(s) if !s.is_empty() => s,
         _ => {
-            return "👋 还没有选择会话，cmux 里现在也没有正在运行的 Claude Code 会话。\n在 Mac 的 cmux 里打开会话后，发 /list 再选。".to_string();
+            return "👋 还没有选择会话，cmux 里现在也没有正在运行的 Claude Code 会话。\n发 /new 新起一个，或者在 Mac 的 cmux 里打开会话后发 /list。".to_string();
         }
     };
     let mut lines: Vec<String> = vec![
-        "👋 还没有选择会话。这里只接管 cmux 里已经在跑的 Claude Code 会话，不会新开一个。".to_string(),
+        "👋 还没有选择会话。发 /new 可以新起一个 Claude Code 会话，也可以从下面已有的里面选：".to_string(),
         String::new(),
         "现在可以接管：".to_string(),
     ];
@@ -40,7 +40,7 @@ pub fn onboarding(sessions: Option<&[(String, String)]>, error: &str) -> String 
         lines.push(format!("{}. {} — {}", i + 1, name, state_label(state)));
     }
     lines.push(String::new());
-    lines.push("发 /switch 1 选中第 1 个，然后直接发消息就行。发 /list 可以随时看列表。".to_string());
+    lines.push("发 /switch 1 选中第 1 个，然后直接发消息就行；/list 随时看列表，/read 看最近回复。".to_string());
     lines.join("\n")
 }
 
@@ -137,6 +137,10 @@ pub fn read_no_path(name: &str) -> String {
     format!("{}没有可读的对话记录。", q(name))
 }
 
+pub fn read_more_hint() -> String {
+    "发 /read 20 可以看更早的内容。".to_string()
+}
+
 // ---- ACP-level rejections ---------------------------------------------------
 
 pub fn not_text() -> String {
@@ -145,6 +149,10 @@ pub fn not_text() -> String {
 
 pub fn list_unavailable(detail: &str) -> String {
     format!("读不到会话列表：{}", crate::util::truncate_chars(detail, 160))
+}
+
+pub fn new_session_failed() -> String {
+    "⚠️ 新会话没有起来。在 Mac 上确认 cmux 开着，并看一眼新开的窗口有没有停在确认框；处理好后发 /new 再试。".to_string()
 }
 
 #[cfg(test)]
@@ -240,8 +248,10 @@ mod tests {
             read_header("chat", 3),
             read_empty("chat"),
             read_no_path("chat"),
+            read_more_hint(),
             not_text(),
             list_unavailable("x"),
+            new_session_failed(),
         ];
         for b in blobs {
             let lower = b.to_lowercase();

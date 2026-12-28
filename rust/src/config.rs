@@ -23,6 +23,16 @@ pub struct Config {
     pub dedup_window: f64,
     /// How many recent transcript entries /read returns by default.
     pub read_default: usize,
+    /// Working directory for sessions created by ACP session/new (falls back to params.cwd).
+    pub spawn_cwd: Option<String>,
+    /// Workspace name passed to `cmux new-workspace --name`.
+    pub spawn_name: String,
+    /// Command passed to `cmux new-workspace --command`.
+    pub spawn_command: String,
+    /// How long to wait for the new Claude Code session to appear and become idle.
+    pub spawn_timeout: f64,
+    /// Poll interval while waiting for the new session.
+    pub spawn_poll: f64,
 }
 
 impl Config {
@@ -35,7 +45,13 @@ impl Config {
             turn_timeout: env_f64("CMUX_BRIDGE_TURN_TIMEOUT", 1800.0),
             hookless_poll: env_f64("CMUX_BRIDGE_HOOKLESS_POLL", 2.0),
             dedup_window: env_f64("CMUX_BRIDGE_DEDUP_WINDOW", 30.0),
-            read_default: env_usize("CMUX_BRIDGE_READ_DEFAULT", 8),
+            read_default: env_usize("CMUX_BRIDGE_READ_DEFAULT", 5),
+            spawn_cwd: env_nonempty("CMUX_BRIDGE_SPAWN_CWD"),
+            spawn_name: env_nonempty("CMUX_BRIDGE_SPAWN_NAME").unwrap_or_else(|| "新会话".to_string()),
+            spawn_command: env_nonempty("CMUX_BRIDGE_SPAWN_COMMAND")
+                .unwrap_or_else(|| "claude --dangerously-skip-permissions".to_string()),
+            spawn_timeout: env_f64("CMUX_BRIDGE_SPAWN_TIMEOUT", 25.0),
+            spawn_poll: env_f64("CMUX_BRIDGE_SPAWN_POLL", 0.25),
         }
     }
 }
@@ -103,4 +119,8 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 fn env_usize(name: &str, default: usize) -> usize {
     env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }

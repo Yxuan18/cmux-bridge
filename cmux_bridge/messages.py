@@ -25,21 +25,21 @@ def onboarding(sessions: list[tuple[str, str]] | None, error: str = "") -> str:
     if error:
         return (
             "👋 还没有选择会话，也读不到 cmux 的会话列表（cmux 可能没在运行）。\n"
-            "在 Mac 上确认 cmux 开着，然后发 /list。"
+            "在 Mac 上确认 cmux 开着，然后发 /list 或 /new。"
         )
     if not sessions:
         return (
             "👋 还没有选择会话，cmux 里现在也没有正在运行的 Claude Code 会话。\n"
-            "在 Mac 的 cmux 里打开会话后，发 /list 再选。"
+            "发 /new 新起一个，或者在 Mac 的 cmux 里打开会话后发 /list。"
         )
     lines = [
-        "👋 还没有选择会话。这里只接管 cmux 里已经在跑的 Claude Code 会话，不会新开一个。",
+        "👋 还没有选择会话。发 /new 可以新起一个 Claude Code 会话，也可以从下面已有的里面选：",
         "",
         "现在可以接管：",
     ]
     for i, (name, state) in enumerate(sessions, 1):
         lines.append(f"{i}. {name} — {state_label(state)}")
-    lines += ["", "发 /switch 1 选中第 1 个，然后直接发消息就行。发 /list 可以随时看列表。"]
+    lines += ["", "发 /switch 1 选中第 1 个，然后直接发消息就行；/list 随时看列表，/read 看最近回复。"]
     return "\n".join(lines)
 
 
@@ -135,6 +135,10 @@ def read_no_path(name: str) -> str:
     return f"{_q(name)}没有可读的对话记录。"
 
 
+def read_more_hint() -> str:
+    return "发 /read 20 可以看更早的内容。"
+
+
 # ---- ACP-level rejections ---------------------------------------------------
 
 def not_text() -> str:
@@ -143,3 +147,7 @@ def not_text() -> str:
 
 def list_unavailable(detail: str) -> str:
     return f"读不到会话列表：{detail[:160]}"
+
+
+def new_session_failed() -> str:
+    return "⚠️ 新会话没有起来。在 Mac 上确认 cmux 开着，并看一眼新开的窗口有没有停在确认框；处理好后发 /new 再试。"

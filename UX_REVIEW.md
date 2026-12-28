@@ -92,3 +92,18 @@
 
 - 单测：45 条通过（含新 `test_messages.py` 的禁词检查、徽章、本地时区）。
 - 端到端（真实 cc-connect + 假 cloud_web 网关，见 ACCEPTANCE_TESTS §5）：`/list` 本地时间与徽章、未选会话引导的编号、`/read` 不再出现"不是 cc-connect 命令"提示。
+
+## 7. 第二轮改进（2026-12-27）
+
+从第一性原理看，手机端只剩下"识别会话、少滚动、少记命令"三类可打磨点；同时先确认哪些是 cc-connect 侧已提供、哪些桥不能碰。
+
+- **会话标题带最近任务摘要**（`discovery.py` / `discovery.rs`）：`session/list` 的 `title` 在 40 字预算内追加最后一条真实用户消息摘要（跳过注入文本，读 transcript 尾部 256 KiB），Cc-connect 列表卡片和 `/switch <摘要关键词>` 都能直接用；引导列表的会话名用去掉状态的同款标签。拿不到摘要就退回原名，不编造。
+- **`/read` 默认 5 条 + 更早提示**（`config.py` / `config.rs` / `control.rs` / `messages`）：默认条数降到 5；默认条数打满时附 `发 /read 20 可以看更早的内容。`；显式 `/read N` 保持原语义。
+- **未选会话引导补 `/read` 提示**：引导末尾同时提醒 `/list` 和 `/read`；不改变编号顺序。
+- **确认已存在、无需桥改的**：cc-connect 的飞书 `/list` 卡片本身已经带 `#N` 按钮和 `act:/switch` 回调（源码 `renderListCard`），桥只负责让标题更好认；`/status`、`/current` 的卡片布局由 cc-connect 提供。
+- **对抗式审查后不做的**：
+  - 发送后提前发一条"已送达/处理中"的 `agent_message_chunk`：cc-connect 会把 `EventText` 当 Claude 回复文本聚合/渲染，会污染最终回复（§5.3 已有同样结论）；飞书 OnIt 表情已提供轻量反馈。
+  - 自然语言路由（"切到 tstools"）在桥内拦截：桥改不了 cc-connect 的当前会话绑定，容易把消息发进错会话；让 cc-connect 的 `/switch <标题关键词>` 承担更安全。
+  - 失败按钮、快捷菜单、输入中状态：都属于 cc-connect 平台层，不碰另外两个组件就无法改。
+  - 标题排序按最近活跃：破坏 `/list` 编号稳定性（§3 编号漂移），保持 `(cwd, surface_id)` 稳定排序。
+- 验证：Python 89 条测试通过（新增 transcript 摘要、标题/标签、jargon 检查），Rust 64 条单测通过，Python/Rust 差分通过（含带摘要标题的 `session/list` 一致）。

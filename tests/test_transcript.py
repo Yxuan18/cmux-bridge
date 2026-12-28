@@ -133,6 +133,32 @@ class TranscriptTests(unittest.TestCase):
         finally:
             os.unlink(p)
 
+    def test_recent_task_collapses_whitespace_and_truncates(self):
+        long_user = {
+            "type": "user",
+            "uuid": "u5",
+            "message": {"role": "user", "content": "  第一行\n\t第二行  第三行  "},
+        }
+        image = {
+            "type": "user",
+            "uuid": "u6",
+            "message": {"role": "user", "content": "[Image: original 1080x1920]"},
+        }
+        p = _write([USER1, TEXT, TOOLRESULT, INTERRUPTED, HOOKFEEDBACK, long_user, image, TEXT])
+        try:
+            self.assertEqual(transcript.recent_task(p), "第一行 第二行 第三行")
+            self.assertEqual(transcript.recent_task(p, 5), "第一行…")
+            self.assertEqual(transcript.recent_task("/nonexistent/x.jsonl", 5), "")
+        finally:
+            os.unlink(p)
+
+    def test_recent_task_empty_when_only_injected(self):
+        p = _write([TEXT, TOOLRESULT, INTERRUPTED, HOOKFEEDBACK])
+        try:
+            self.assertEqual(transcript.recent_task(p), "")
+        finally:
+            os.unlink(p)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,11 @@
 """User-facing copy: one voice, names the session, no internal jargon."""
 
 import datetime
+import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -34,6 +36,7 @@ class OnboardingTests(unittest.TestCase):
     def test_no_sessions_points_to_list(self):
         t = messages.onboarding([])
         self.assertIn("/list", t)
+        self.assertIn("/new", t)
         self.assertNotIn("/switch", t)
 
     def test_list_error_says_cmux_may_be_down(self):
@@ -86,8 +89,10 @@ class OnboardingTests(unittest.TestCase):
             messages.read_header("chat", 3),
             messages.read_empty("chat"),
             messages.read_no_path("chat"),
+            messages.read_more_hint(),
             messages.not_text(),
             messages.list_unavailable("x"),
+            messages.new_session_failed(),
         ]
         for b in blobs:
             for word in JARGON:
@@ -95,7 +100,7 @@ class OnboardingTests(unittest.TestCase):
 
 
 class TitleAndTimeTests(unittest.TestCase):
-    def _sess(self, state="等待输入"):
+    def _sess(self, state="等待输入", transcript_path=""):
         return discovery.LiveSession(
             session_id="11111111-2222-3333-4444-555555555555",
             surface_id="AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
@@ -106,13 +111,25 @@ class TitleAndTimeTests(unittest.TestCase):
             pid=1,
             updated_at=1.0,
             updated_at_iso="",
-            transcript_path="",
+            transcript_path=transcript_path,
         )
 
     def test_title_has_state_badge(self):
         self.assertEqual(self._sess().title, "tstools · 💤 等待输入")
         self.assertEqual(self._sess("正在运行").title, "tstools · ⏳ 正在运行")
         self.assertEqual(self._sess("等待确认").title, "tstools · ❗ 等待确认")
+
+    def test_title_and_label_include_recent_task(self):
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            row = {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "  帮我修\n这个 bug  "}}
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        try:
+            s = self._sess(transcript_path=path)
+            self.assertEqual(s.title, "tstools · 💤 等待输入 · 帮我修 这个 bug")
+            self.assertEqual(s.label, "tstools · 帮我修 这个 bug")
+        finally:
+            os.unlink(path)
 
     def test_updated_at_is_local_with_offset(self):
         s = discovery._local_iso(1798340000.0)

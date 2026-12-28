@@ -1,9 +1,8 @@
 # cmux-bridge
 
-让 cc-connect 1.5.5（飞书 / 微信）控制 **cmux 里已经在运行的 Claude Code 交互式会话**。
-它不新起 Claude 进程、不改 cmux / Claude Code 配置，是一个实现 ACP 协议（stdio JSON-RPC）的服务端，由 cc-connect 的 `type = "acp"` 拉起。默认运行时是单个 Rust 二进制 `bin/cmux-bridge`（`rust/`）；`cmux_bridge/` 保留语义对等的 Python 实现作为参考与回退（`--runtime python`）。
+让 cc-connect 1.5.5（飞书 / 微信）控制 **cmux 里已经在运行的 Claude Code 交互式会话**；发 `/new` 时也可以通过 `cmux new-workspace` 新开一个运行 Claude Code 的 cmux 工作区并接管它（`session/new`）。不改 cmux / Claude Code 配置，是一个实现 ACP 协议（stdio JSON-RPC）的服务端，由 cc-connect 的 `type = "acp"` 拉起。默认运行时是单个 Rust 二进制 `bin/cmux-bridge`（`rust/`）；`cmux_bridge/` 保留语义对等的 Python 实现作为参考与回退（`--runtime python`）。
 
-设计、证据与验收见同目录 `RESEARCH.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`、`ACCEPTANCE_TESTS.md`；性能审查与实施结果见 `PERF_REVIEW.md`；Rust 重写的设计、对等验证与对抗式审查见 `RUST_PORT.md`。
+设计、证据与验收见同目录 `RESEARCH.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`、`ACCEPTANCE_TESTS.md`；性能审查与实施结果见 `PERF_REVIEW.md`；Rust 重写的设计、对等验证与对抗式审查见 `RUST_PORT.md`；可选能力的对抗式审查与默认关闭规则见 `CAPABILITIES.md`。
 
 ## 启用（需要你确认后执行）
 
@@ -11,13 +10,15 @@
 cd /Users/xuan/SEC/chat/cmux-bridge
 .venv/bin/python scripts/enable_production.py           # 预览：打印将写入的配置（app_secret 打码）+ 握手 preflight（不改文件）
 .venv/bin/python scripts/enable_production.py --apply   # 备份 ~/.cc-connect/config.toml.bak-<时间戳> 后写入
-.venv/bin/python scripts/enable_production.py --check   # 一句话：配置是否已指向 cmux-bridge
+.venv/bin/python scripts/enable_production.py --check   # 一句话：配置是否已指向 cmux-bridge，以及已开启哪些可选能力
+.venv/bin/python scripts/enable_production.py --list-capabilities   # 列出默认关闭的可选能力
+.venv/bin/python scripts/enable_production.py --enable lang --enable name   # 仅预览开启指定可选能力
 cc-connect --config ~/.cc-connect/config.toml           # 前台启动（或你原来的启动方式）
 ```
 
-默认生成 Rust 配置：`cmd = /Users/xuan/SEC/chat/cmux-bridge/bin/cmux-bridge`、`args = []`，不再需要 `PYTHONPATH` / `.venv`。要回退到 Python 版加 `--runtime python`（或从备份恢复）。本机生产配置已于 2026-12-27 14:47 切到 Rust 版（`--check` 报告 `Rust 二进制`）。
+默认生成 Rust 配置：`cmd = /Users/xuan/SEC/chat/cmux-bridge/bin/cmux-bridge`、`args = []`，不再需要 `PYTHONPATH` / `.venv`；`[projects.agent.options.env]` 写入 `CMUX_BRIDGE_SPAWN_CWD`（默认 `<work-dir>/chat`，即 `/Users/xuan/SEC/chat`，避免 `/new` 新会话落在未信任目录停在 Claude 的信任确认框；可用 `--spawn-cwd` 覆盖）。要回退到 Python 版加 `--runtime python`（或从备份恢复）。本机生产配置已于 2026-12-27 14:47 切到 Rust 版（`--check` 报告 `Rust 二进制`）。
 
-`--apply` 做的是：把 `~/.cc-connect/config.toml` 里现有 `sec` 项目的 agent 从 `claudecode` 改成 `acp`（默认 `cmd = bin/cmux-bridge`、`args = []`；`--runtime python` 时用 `cmd = .venv/bin/python`、`args = ["-m","cmux_bridge.acp_server"]`、`PYTHONPATH`），设 `inject_sender = false`、`history_bootstrap.enabled = false`、`disabled_commands`（只留 `/list /switch /current /status /stop /help /version`）、顶层 `[[commands]] read`（`/read` 不经过 cc-connect 的"不是命令"提示）、飞书 `allow_from = 本人 open_id`、`allow_chat = DM chat id`。保留 `app_id` / `app_secret` 原值与飞书平台本身。**不新增 project**（cc-connect 每个 `[[projects]]` 各建一个平台连接，同 app 两个项目会打架）。手机端文案与交互审查见 `UX_REVIEW.md`。
+`--apply` 做的是：把 `~/.cc-connect/config.toml` 里现有 `sec` 项目的 agent 从 `claudecode` 改成 `acp`（默认 `cmd = bin/cmux-bridge`、`args = []`；`--runtime python` 时用 `cmd = .venv/bin/python`、`args = ["-m","cmux_bridge.acp_server"]`、`PYTHONPATH`），设 `inject_sender = false`、`history_bootstrap.enabled = false`、`disabled_commands`（基线只留 `/new /list /switch /current /status /stop /help /version`；其余可选能力默认关闭，用 `--enable <能力>` 逐项开启，见 `CAPABILITIES.md`）、顶层 `[[commands]] read`（`/read` 不经过 cc-connect 的"不是命令"提示）、`[projects.agent.options.env] CMUX_BRIDGE_SPAWN_CWD`、飞书 `allow_from = 本人 open_id`、`allow_chat = DM chat id`。保留 `app_id` / `app_secret` 原值与飞书平台本身。**不新增 project**（cc-connect 每个 `[[projects]]` 各建一个平台连接，同 app 两个项目会打架）。手机端文案与交互审查见 `UX_REVIEW.md`。
 
 回滚：`cp ~/.cc-connect/config.toml.bak-<时间戳> ~/.cc-connect/config.toml`。
 
@@ -25,19 +26,32 @@ cc-connect --config ~/.cc-connect/config.toml           # 前台启动（或你�
 
 | 发 | 结果 |
 |---|---|
-| `/list` | 列出 cmux 里活着的 Claude Code 会话，标题带状态徽章（⏳ 正在运行 / 💤 等待输入 / ❗ 等待确认 / ✏️ 有草稿 / ❔ 未知），时间本地时区 |
-| `/switch <编号>` | 选中会话（编号是当次 `/list` 的顺序，底层按 session UUID 校验） |
+| `/new [名字]` | 清空机器人这边的对话记录；下一条消息触发 `session/new`，调 `cmux new-workspace --name 新会话 --cwd <spawn_cwd> --command "claude --dangerously-skip-permissions"` 新起一个 Claude Code 会话并直接接管它；等新会话进入"等待输入"后才返回。失败时下一条消息会提示"新会话没有起来" |
+| `/list` | 列出 cmux 里活着的 Claude Code 会话，标题带状态徽章（⏳ 正在运行 / 💤 等待输入 / ❗ 等待确认 / ✏️ 有草稿 / ❔ 未知）和最近一条用户消息摘要，时间本地时区 |
+| `/switch <编号>` | 选中会话（编号是当次 `/list` 的顺序，底层按 session UUID 校验；也可以按标题摘要关键词选） |
 | 普通文本 | 提交到选中会话的输入框（`cmux paste --submit`），等回合结束把最终回复发回 |
-| `/read [N]` | 最近 N 条对话摘要（读 transcript，不提交给 Claude），带 `📋 「会话名」` 标题 |
+| `/read [N]` | 最近 N 条对话摘要（默认 5 条，最多 50 条；读 transcript，不提交给 Claude），带 `📋 「会话名」` 标题；默认条数打满时提示 `/read 20` 看更早 |
 | `/stop` | 发 Esc 中断；对话框打开时不发 |
 | `/current` `/status` `/help` | cc-connect 内建 |
 
 首次启用后先发 `/list` 再 `/switch <编号>`；没选会话时发文本会收到内嵌会话列表的引导。每一条失败消息都会点名会话并给出下一步（如"发 /list 重新选一个"）。
 
+### 可选能力（默认全部关闭）
+
+基线之外的能力不默认开启；当前可逐项开启的 cc-connect 本地能力：`lang`（`/lang`）、`quiet`（`/quiet`）、`name`（`/name`）、`whoami`（`/whoami`）、`skills`（`/skills`）。用法：
+
+```bash
+.venv/bin/python scripts/enable_production.py --list-capabilities
+.venv/bin/python scripts/enable_production.py --enable lang,name --apply
+```
+
+每个候选能力的第一性原理审查、拒绝/暂缓原因和新增能力的验收要求见 `CAPABILITIES.md`。拒绝开放的能力（权限模式、自动批准、宿主 shell/配置写入等）不提供开关。
+
 ## 行为边界（设计如此）
 
 - 提交前每次实时校验：会话还在 cmux、pid 活且是 claude、surface 在、`input_state` 的 `surface_id` 对得上。
-- 输入框有草稿（Mac 端）→ 拒发；有确认对话框 → 拒发；普通 shell → 拒发。**从不用 `--force`**，不自动按键/不自动批准、不改权限模式。
+- 驱动已有会话时：输入框有草稿（Mac 端）→ 拒发；有确认对话框 → 拒发；普通 shell → 拒发。**从不用 `--force`**，不自动按键/不自动批准、不改已有会话的权限模式。
+- `/new` 新起的会话由固定 argv 调用 `cmux new-workspace` 创建（默认命令 `claude --dangerously-skip-permissions`，与用户手动执行的命令一致）；工作目录必须是绝对路径且已存在，默认生产值 `CMUX_BRIDGE_SPAWN_CWD=/Users/xuan/SEC/chat`。可用环境变量调整：`CMUX_BRIDGE_SPAWN_CWD`、`CMUX_BRIDGE_SPAWN_NAME`、`CMUX_BRIDGE_SPAWN_COMMAND`、`CMUX_BRIDGE_SPAWN_TIMEOUT`（默认 25 秒）、`CMUX_BRIDGE_SPAWN_POLL`（默认 0.25 秒）。
 - 同一会话串行（flock）；30 秒内相同内容去重；失败不重试。
 - 等待回合是事件驱动：`cmux events` 流 + kqueue 监听 transcript 追加（标准库），无 2 秒轮询；只有 hook-less 会话（`input_state.lifecycle=unknown`）保留 2 秒 `input_state` 复查用于发现对话框。
 - prompt 经 stdin 传给 `cmux paste --submit -`，不进进程表，单条上限 15 MiB。
@@ -48,7 +62,7 @@ cc-connect --config ~/.cc-connect/config.toml           # 前台启动（或你�
 
 ```bash
 cd /Users/xuan/SEC/chat/cmux-bridge
-.venv/bin/python -m unittest discover -s tests      # 76 个 Python 测试（含 Rust 黑盒/差分）
+.venv/bin/python -m unittest discover -s tests      # 89 个 Python 测试（含 Rust 黑盒/差分）
 .venv/bin/python -m cmux_bridge.cli list            # 只读：看当前能接管的会话（Python 版）
 .venv/bin/python -m cmux_bridge.cli version
 bin/cmux-bridge list                                # 只读：同一列表（Rust 版）
@@ -69,3 +83,4 @@ Python 侧只依赖标准库（>=3.11），`.venv` 由 `uv sync` 创建；Rust �
 - cc-connect 日志里搜 `acp:` 看协议层错误；`bridge.log` 看详细事件。
 - 状态目录 `~/.local/state/cmux-bridge/`（`locks/`、`recent.json`、`journal.jsonl`、`bridge.log`）可整个删除重置。
 - 错误码清单见 `IMPLEMENTATION_PLAN.md` §5。
+- `/new` 起不来：确认 Mac 上 cmux 在运行、`CMUX_BRIDGE_SPAWN_CWD` 是已存在的绝对路径且已信任（`~/.claude.json` 的 `hasTrustDialogAccepted`），并看新工作区有没有停在确认框；处理后重新发 `/new`。

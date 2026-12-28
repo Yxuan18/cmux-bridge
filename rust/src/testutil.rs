@@ -28,6 +28,11 @@ pub fn cfg_for(dir: &Path) -> Config {
         turn_timeout: 1800.0,
         hookless_poll: 2.0,
         dedup_window: 30.0,
-        read_default: 8,
+        read_default: 5,
+        spawn_cwd: None,
+        spawn_name: "新会话".to_string(),
+        spawn_command: "claude --dangerously-skip-permissions".to_string(),
+        spawn_timeout: 2.0,
+        spawn_poll: 0.05,
     }
 }

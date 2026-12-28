@@ -2,7 +2,8 @@
 
 cc-connect runs this as `type = "acp"` agent. It exposes live cmux Claude Code
 sessions via session/list and drives an existing session via session/prompt,
-session/cancel. It never creates a new Claude Code process.
+session/cancel. session/new creates a new workspace in cmux running Claude Code;
+the bridge never spawns claude directly outside cmux.
 """
 
 from __future__ import annotations
@@ -17,10 +18,9 @@ from .util import ensure_state_dir, log_event
 
 _SENDER_PREFIX = re.compile(r"^\[cc-connect sender_id=[^\]]*\]\n")
 
-# session/new must not create a Claude Code process. Instead of erroring (which
-# cc-connect surfaces only as "启动 Agent 会话失败" in the chat, hiding the
-# reason), return this placeholder id: any prompt sent to it answers with
-# guidance text and never reaches a real session.
+# If spawning a new session fails, cc-connect would only show
+# "启动 Agent 会话失败" in the chat. Return this placeholder id instead and keep
+# the failure text for the next prompt, which is shown to the user.
 UNBOUND_SID = "cmux-unbound"
 
 
@@ -30,7 +30,7 @@ def _onboarding_text() -> str:
     except discovery.CmuxError as e:
         log_event("onboarding_list_error", detail=str(e)[:200])
         return messages.onboarding(None, error=str(e)[:120])
-    return messages.onboarding([(s.name, s.state) for s in live])
+    return messages.onboarding([(s.label, s.state) for s in live])
 
 
 class AcpServer:
@@ -40,6 +40,8 @@ class AcpServer:
         self._inflight: dict[str, threading.Event] = {}
         self._inflight_lock = threading.Lock()
         self._hints: dict[str, discovery.LiveSession] = {}
+        self._spawn_lock = threading.Lock()
+        self._spawn_error: str | None = None
         self._stop = False
 
     # ---- transport -------------------------------------------------------
@@ -133,9 +135,22 @@ class AcpServer:
             self._handle_resume(mid, params)
             return
         if method == "session/new":
-            self._session_id = UNBOUND_SID
-            log_event("acp_new_unbound")
-            self._reply_result(mid, {"sessionId": UNBOUND_SID})
+            cwd = params.get("cwd") if isinstance(params.get("cwd"), str) else ""
+            try:
+                live = discovery.spawn_session(cwd)
+            except discovery.CmuxError as e:
+                log_event("acp_new_failed", detail=str(e)[:200])
+                self._session_id = UNBOUND_SID
+                with self._spawn_lock:
+                    self._spawn_error = messages.new_session_failed()
+                self._reply_result(mid, {"sessionId": UNBOUND_SID})
+                return
+            self._session_id = live.session_id
+            self._hints[live.session_id] = live
+            with self._spawn_lock:
+                self._spawn_error = None
+            log_event("acp_new_spawned", session=live.session_id[:8])
+            self._reply_result(mid, {"sessionId": live.session_id})
             return
         if method == "session/prompt":
             t = threading.Thread(target=self._handle_prompt, args=(mid, params), daemon=True)
@@ -212,7 +227,13 @@ class AcpServer:
 
         if sid == UNBOUND_SID or not isinstance(sid, str) or not discovery.valid_uuid(sid):
             # Never falls through to control.submit: no session was chosen.
-            self._emit_text(sid if isinstance(sid, str) and sid else UNBOUND_SID, _onboarding_text())
+            with self._spawn_lock:
+                spawn_err = self._spawn_error
+                self._spawn_error = None
+            self._emit_text(
+                sid if isinstance(sid, str) and sid else UNBOUND_SID,
+                spawn_err if spawn_err else _onboarding_text(),
+            )
             self._reply_result(mid, {"stopReason": "end_turn"})
             return
         if text == "/read" or text.startswith("/read "):

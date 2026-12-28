@@ -574,11 +574,12 @@ pub fn read_recent(cfg: &Config, session_id: &str, n: Option<usize>) -> Outcome 
     if shown == 0 || txt == transcript::EMPTY_SUMMARY {
         return Outcome::new(true, "OK", messages::read_empty(&live.name));
     }
-    Outcome::new(
-        true,
-        "OK",
-        format!("{}\n{}", messages::read_header(&live.name, shown), txt),
-    )
+    let mut out = format!("{}\n{}", messages::read_header(&live.name, shown), txt);
+    if shown >= count && count <= cfg.read_default {
+        out.push_str("\n\n");
+        out.push_str(&messages::read_more_hint());
+    }
+    Outcome::new(true, "OK", out)
 }
 
 #[cfg(test)]

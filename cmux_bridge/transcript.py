@@ -15,6 +15,7 @@ import os
 
 _MAX_TAIL_BYTES = 2 * 1024 * 1024
 _CHUNK = 64 * 1024
+_RECENT_TASK_MAX_BYTES = 256 * 1024
 
 EMPTY_SUMMARY = "（最近没有可显示的对话记录）"
 
@@ -196,6 +197,34 @@ def last_user_text(path: str) -> str:
         txt = _user_text(entry)
         if txt and not _is_injected(txt):
             return txt
+    return ""
+
+
+def recent_task(path: str, max_chars: int = 24) -> str:
+    """Short one-line hint from the last real user prompt, for the session list.
+
+    Bounded to the transcript tail (256 KiB) so /list stays cheap on long
+    conversations. Returns "" when nothing suitable is found; callers must not
+    invent a summary.
+    """
+    if not path or max_chars <= 0:
+        return ""
+    for entry in _iter_records_reverse(path, max_bytes=_RECENT_TASK_MAX_BYTES):
+        if entry.get("type") != "user" or entry.get("isSidechain"):
+            continue
+        txt = _user_text(entry)
+        if not txt or _is_injected(txt):
+            continue
+        if txt.startswith("[Image:") or txt.startswith("[File:"):
+            continue
+        txt = " ".join(txt.split())
+        if not txt:
+            continue
+        if len(txt) > max_chars:
+            if max_chars == 1:
+                return "…"
+            txt = txt[: max_chars - 1].rstrip() + "…"
+        return txt
     return ""
 
 

@@ -79,7 +79,7 @@ cc-connect 1.5.5（进程，不改源码）
    ▼
 cmux-bridge（Python，uv 管理，标准库无外部依赖）
    ├─ acp_server.py      ACP：initialize / session/list / session/resume(load) / session/prompt / session/cancel
-   │                     + /read 拦截 + 未选会话占位（cmux-unbound）
+   │                     + /read 拦截 + session/new 新起 cmux 会话 + 未选会话占位（cmux-unbound）
    ├─ discovery.py       会话发现：cmux sessions list + tree + kill -0 + ps + input_state → Session 表
    ├─ control.py         提交：锁 → 复核 → input_state 分支 → 去重 → paste --submit → 等待 → 取消
    ├─ events.py          cmux events 订阅：UserPromptSubmit / Stop / Notification / AskUserQuestion
@@ -117,9 +117,9 @@ Session {
 | ACP 方法 | Bridge 行为 |
 |---|---|
 | `initialize` | 返回 `agentCapabilities.loadSession=true`、`sessionCapabilities.list={}`、`sessionCapabilities.resume={}`（都 advertise，避免 cc-connect 走 `session/new`） |
-| `session/list {cwd}` | 调 discovery；**每条返回 `cwd: ""`**（绕过 cc-connect `convertSessionList` 的 cwd 过滤，RESEARCH 5.11-7）；`title` = `<basename(cwd)> · <状态中文>`（状态见 §4.4）；`sessionId` = Claude Code session UUID；`updatedAt` = transcript mtime。只列 `agent=claude ∧ pid 活` 的会话。 |
+| `session/list {cwd}` | 调 discovery；**每条返回 `cwd: ""`**（绕过 cc-connect `convertSessionList` 的 cwd 过滤，RESEARCH 5.11-7）；`title` = `<basename(cwd)> · <状态中文>`，并在 40 字预算内追加最近一条真实用户消息摘要（cc-connect 列表卡片按 40 字截断）；`sessionId` = Claude Code session UUID；`updatedAt` = transcript mtime。只列 `agent=claude ∧ pid 活` 的会话。 |
 | `session/resume {sessionId, cwd}` / `session/load` | 校验 session_id 在 discovery 里且 pid 活 → 记住"当前 ACP 会话"映射 → 返回成功。不新起进程。 |
-| `session/new` | 不创建 Claude 进程，返回占位 id `cmux-unbound`：发给它的 prompt 回一段引导文本（"请先 /list 再 /switch <编号>"），不落任何会话；`session/resume` 也接受该占位 id。理由：CC 对 `session/new` 报错只会在聊天里显示 "❌ 错误: 启动 Agent 会话失败"，真因看不见（RESEARCH §3.15）。 |
+| `session/new` | 新起一个 cmux 工作区运行 Claude Code：解析 cwd（优先 `CMUX_BRIDGE_SPAWN_CWD`，否则 params.cwd；必须是绝对存在的目录），记录当前 live session 快照，执行 `cmux new-workspace --name <spawn_name> --cwd <cwd> --command <spawn_command>`（默认名称`新会话`、命令 `claude --dangerously-skip-permissions`），轮询 discovery 直到出现新的 live 且状态为「等待输入」的会话（超时默认 25 秒），返回该 session_id 并放入 hint。失败时仍返回占位 id `cmux-unbound`，记住友好错误文案，下一条 prompt 发出失败引导（代替 cc-connect 的 "启动 Agent 会话失败"）；`session/resume` 也接受占位 id。 |
 | `session/prompt {sessionId, prompt}` | 见 §4.3。**阻塞到回合结束**再返回 `{"stopReason":"end_turn"}`，期间用 `session/update` 的 `agent_message_chunk` 发一条完整文本；`/read [N]` 在此拦截，不提交给 Claude。 |
 | `session/cancel` | 找到 session → 检查 input_state：dialog/needsInput 时不发任何键；否则只发 `cmux send-key <surface> esc`（**不带 `--force`**）。不自动批准任何对话框。 |
 | `session/request_permission`（server→client） | **MVP 不实现**（不自动批准；权限对话框只发通知） |
@@ -199,9 +199,10 @@ Session {
 | `/stop` | cc-connect → `AgentSessionCanceller.CancelTurn` → Bridge `session/cancel` | `send-key esc`（无 --force）；dialog 时不发；回报"已发送中断；结果未知" |
 | `/help` | cc-connect | 内建帮助 |
 | 普通文本 | cc-connect → Bridge `session/prompt` | §4.3 |
-| `/new` | cc-connect → `session/new` | Bridge 返回占位 `cmux-unbound` → 下一条消息收到"请先 /list 再 /switch"；生产配置用 `disabled_commands` 直接禁用 `/new` |
+| `/new` | cc-connect → `session/new` | cc-connect 先新建本地会话；下一条消息触发 `session/new`，Bridge 用 `cmux new-workspace` 新起 Claude Code 会话并直接接管；失败则下一条消息收到"新会话没有起来"的引导 |
 | 其他内建命令 | cc-connect | 生产配置 `disabled_commands` 只留 `/list /switch /current /status /stop /help /version` |
 | `/history` | cc-connect → ACP Kimi only | 不可用；用 `/read` 替代 |
+| 其他可选能力 | cc-connect 内建命令（默认关闭） | 基线之外的 cc-connect 本地能力通过 `enable_production.py --enable <能力>` 逐项显式开启；候选审查、拒绝/暂缓原因见 `CAPABILITIES.md` |
 
 飞书：cc-connect 本身在飞书用卡片；`/list` 文本格式由 `session/list` 的 title 决定。微信：纯文本 + 编号。
 
@@ -219,7 +220,7 @@ Session {
 | 8 | 参数化 subprocess | 同上；`--` 分隔选项与文本；uuid 正则校验（`^[0-9A-Fa-f-]{36}$`） | 单测注入 `; rm -rf` 文本只当参数 |
 | 9 | 同会话串行化 | 文件锁 `flock` per session（跨进程，因为 cc-connect 可能起多个 ACP 子进程）；拿不到锁回复"上一轮还在运行"；不排队堆积（或队列上限 1） | 并发测试两 prompt 同时来 → 第二条被拒或等第一条完 |
 | 10 | 防重复执行 | cc-connect MessageDedup（60s，messageID）已有一层；Bridge 侧再按 `(session_id, sha256(prompt), 30s 窗口)` 去重；`paste` 失败不自动重试（避免重放） | 单测 + 重发同一消息 |
-| 11 | 不自动批准 / 不改权限模式 | 不实现 `session/request_permission` 应答；不发任何选项键（`down/enter`）；不写 `~/.claude/settings.json`、不改 `mode`/`permission_mode`；`bypassPermissions` 会话同样只做通知 | 代码中无 `enter` 键发送（除显式 `/stop` 之外的键只有 esc）；grep 验证 |
+| 11 | 不自动批准 / 不改权限模式 | 驱动已有会话时不实现 `session/request_permission` 应答；不发任何选项键（`down/enter`）；不写 `~/.claude/settings.json`、不改已有会话的 `mode`/`permission_mode`。例外：`/new` 新架会话按用户指定命令 `claude --dangerously-skip-permissions` 启动（可用 `CMUX_BRIDGE_SPAWN_COMMAND` 覆盖） | 代码中无 `enter` 键发送（除显式 `/stop` 之外的键只有 esc）；grep 验证；新会话启动命令单测断言 |
 | 12 | 超时/断线/退出/休眠/socket 失效的明确反馈 | 每条路径都有明确的失败分类回复：`EMPTY`、`BUSY`、`CMUX_TIMEOUT`、`CMUX_SOCKET_DOWN`、`SESSION_GONE`、`STATE_UNKNOWN`、`DIALOG_OPEN`、`DRAFT_PRESENT`、`DUPLICATE`、`CMD_FAILED`、`NO_ACK`、`TIMEOUT`、`CANCELLED`、`NO_TEXT`、`INTERNAL`（见 `control.Outcome`） | 验收表逐条 |
 | 13 | 未知标 unknown | §4.4 状态机；Esc 后的分裂状态 → `未知`；事件缺口（seq 跳号）→ `未知` | 单测 |
 | 14 | 不覆盖 Mac 未提交输入 | `state == draft` 一律拒绝 `paste`；绝不用 `--force`；不清空草稿；`send` 不用 | 隔离测试复现（RESEARCH 3.10 步骤 4）已成回归用例 |
@@ -265,7 +266,7 @@ tests/
 [[projects]]
 name = "sec"
 inject_sender = false
-disabled_commands = ["new", "name", "usage", "history", "allow", "model", "reasoning", "mode", "lang",
+disabled_commands = ["name", "usage", "history", "allow", "model", "reasoning", "mode", "lang",
   "quiet", "provider", "memory", "cron", "timer", "heartbeat", "compress", "cancel", "commands",
   "skills", "config", "doctor", "upgrade", "restart", "alias", "delete", "bind", "search", "shell",
   "show", "dir", "tts", "workspace", "whoami", "web", "diff", "ps"]
@@ -274,12 +275,12 @@ disabled_commands = ["new", "name", "usage", "history", "allow", "model", "reaso
 type = "acp"
 
 [projects.agent.options]
-cmd = "/Users/xuan/SEC/chat/cmux-bridge/.venv/bin/python"
-args = ["-m", "cmux_bridge.acp_server"]
+cmd = "/Users/xuan/SEC/chat/cmux-bridge/bin/cmux-bridge"
+args = []
 work_dir = "/Users/xuan/SEC"
 
 [projects.agent.options.env]
-PYTHONPATH = "/Users/xuan/SEC/chat/cmux-bridge"
+CMUX_BRIDGE_SPAWN_CWD = "/Users/xuan/SEC/chat"
 
 [projects.history_bootstrap]
 enabled = false

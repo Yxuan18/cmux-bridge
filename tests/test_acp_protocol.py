@@ -19,6 +19,7 @@ from cmux_bridge import acp_server, config, control, discovery  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 SFACE = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+SID2 = "33333333-2222-3333-4444-555555555555"
 
 
 def _live(sid=SID, name="chat", state_str="等待输入"):
@@ -114,25 +115,47 @@ class AcpTests(unittest.TestCase):
         r = self._response(3)
         self.assertIn("error", r)
 
-    def test_session_new_returns_unbound_placeholder(self):
+    def test_session_new_spawns_and_returns_new_session_id(self):
+        called = []
+
+        def fake_spawn(cwd):
+            called.append(cwd)
+            return _live(sid=SID2, name="new-chat")
+
+        self._patch("cmux_bridge.acp_server.discovery.spawn_session", fake_spawn)
+        self._req(4, "session/new", {"cwd": "/tmp", "mcpServers": []})
+        r = self._response(4)
+        self.assertNotIn("error", r)
+        self.assertEqual(r["result"]["sessionId"], SID2)
+        self.assertEqual(called, ["/tmp"])
+
+    def test_session_new_failure_returns_unbound_placeholder(self):
         # cc-connect turns a session/new error into a bare "启动 Agent 会话失败";
-        # a placeholder session lets the guidance reach the chat instead.
+        # a placeholder session lets the failure guidance reach the chat instead.
+        def boom(cwd):
+            raise discovery.CmuxError("cmux down")
+
+        self._patch("cmux_bridge.acp_server.discovery.spawn_session", boom)
         self._req(4, "session/new", {"cwd": "/tmp", "mcpServers": []})
         r = self._response(4)
         self.assertNotIn("error", r)
         self.assertEqual(r["result"]["sessionId"], acp_server.UNBOUND_SID)
+        self._req(5, "session/prompt", {"sessionId": acp_server.UNBOUND_SID, "prompt": [{"type": "text", "text": "hi"}]})
+        r = self._response(5)
+        self.assertEqual(r["result"]["stopReason"], "end_turn")
+        chunks = [m for m in self.sent if m.get("method") == "session/update"]
+        self.assertIn("新会话没有起来", chunks[-1]["params"]["update"]["content"]["text"])
 
     def test_prompt_on_unbound_returns_guidance_without_submit(self):
         called = []
         self._patch("cmux_bridge.acp_server.control.submit", lambda *a, **k: called.append(1))
-        self._req(41, "session/new", {"cwd": "/tmp", "mcpServers": []})
-        self._response(41)
         self._req(42, "session/prompt", {"sessionId": acp_server.UNBOUND_SID, "prompt": [{"type": "text", "text": "hi"}]})
         r = self._response(42)
         self.assertEqual(r["result"]["stopReason"], "end_turn")
         self.assertEqual(called, [])
         chunks = [m for m in self.sent if m.get("method") == "session/update"]
         self.assertIn("/switch", chunks[-1]["params"]["update"]["content"]["text"])
+        self.assertIn("/new", chunks[-1]["params"]["update"]["content"]["text"])
 
     def test_resume_unbound_is_accepted(self):
         self._req(43, "session/resume", {"sessionId": acp_server.UNBOUND_SID, "cwd": "", "mcpServers": []})

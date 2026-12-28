@@ -89,7 +89,7 @@
 
 ### 4.1 已核对的安全性质（逐条有代码路径或测试）
 
-- **不新起 Claude、不 resume 假装。** 无 claude 启动路径；`session/new` 只返回 `cmux-unbound` 占位；所有提交走现有 cmux surface。
+- **不伪装历史、驱动真实进程。** 所有提交走现有 cmux surface；`session/new` 仅在飞书 `/new` 路径下通过 `cmux new-workspace` 新起真实 Claude Code 进程并等待其就绪，失败时回退 `cmux-unbound` 占位；不通过 resume 伪造实时接管。
 - **提交前复核。** 复用 resume 阶段的 hint 后仍重新读 `sessions list` + `ps` + `input_state` 校验 session / pid / comm / surface_id；有草稿、对话框、未知状态一律拒发；无 `--force`、无自动按键、不改权限模式。
 - **无 shell 注入面。** 所有外部命令用 `Command::new(argv[0]).args(...)`，不经 shell；prompt 正文经 stdin 传入 `cmux paste --surface … --submit -`，不进 argv、不进 `ps`、不受 `ARG_MAX` 1 MB 限制（上限 15 MiB）。
 - **并发与竞态。** 会话级 `flock` 非阻塞，忙则 `BUSY_LOCK`；同会话重复内容 30 秒去重（`recent.json` 先写临时文件再 rename，0600）；取消通过 `CancelToken` 唤醒等待线程；旧事件流按 generation 丢弃；输出经 `Mutex<Box<dyn Write>>` 整行串行化，prompt 线程与主线程不会交错半行 JSON。
