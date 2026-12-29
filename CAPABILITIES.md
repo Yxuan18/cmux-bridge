@@ -4,7 +4,7 @@
 
 ## 结论
 
-基线只保留接管已有会话所需的最小集合：`/new /list /switch /current /status /stop /help /version` 和桥内 `/read`。其他能力逐项评估、逐项开关，**默认全部关闭**；需要时用 `--enable <能力>` 显式开启，不提供"一键全开"。
+基线只保留接管已有会话所需的最小集合：`/new /list /switch /current /status /stop /help /version`、桥内 `/read`，以及 cc-connect 1.5.8+ 会话归属兼容所需的桥内 `/cmux`（`/cmux list|claim|cancel`，基线命令，不是可选能力）。其他能力逐项评估、逐项开关，**默认全部关闭**；需要时用 `--enable <能力>` 显式开启，不提供"一键全开"。内建基线按 cc-connect v1.5.8-beta.1 的 48 个 canonical ID 生成（含 `goal` `retry` `start` `bg` `fg`，全部默认禁用）。
 
 能力开关只改变 `~/.cc-connect/config.toml` 的 `disabled_commands`（以及未来的 `CMUX_BRIDGE_ENABLE_*` 环境变量），不修改 cc-connect 二进制、不修改 Claude Code 配置，也不改变现有会话。
 
@@ -40,7 +40,13 @@
 .venv/bin/python scripts/enable_production.py --enable lang,name --apply    # 备份后写入
 ```
 
-写入后需要重启 cc-connect 才加载新的 `disabled_commands`；`--check` 会报告当前已开启的可选能力。
+写入后需要重启 cc-connect 才加载新的 `disabled_commands`；`--check` 会报告当前已开启的可选能力，并提醒旧配置缺失的新内建 ID 或缺失的 `cmux` 自定义命令注册。
+
+## 桥内可选项（默认关闭，仅 Rust 生产运行时）
+
+| 能力 | 开启方式 | 行为 | 风险与失败路径 | 验收 |
+|---|---|---|---|---|
+| `progress` | `CMUX_BRIDGE_ENABLE_PROGRESS=1`，或 bridge 配置文件 `progress = "tools"`（文件优先；默认 `off`） | 回合进行中把 transcript 的 `tool_use` / 失败 `tool_result` 映射为 ACP `tool_call` / `tool_call_update`，让飞书进度卡片显示工具名字与裁剪后的输入 | 默认关闭；只发工具名与白名单投影字段（Bash 命令 ≤600 字等），不发 Write/Edit 内容、工具输出或最终文本；单轮上限 200 条；回调失败只影响进度，不影响回合结果；Bash 命令可能包含敏感词，介意时保持关闭 | Rust 单测：`control::submit_emits_tool_progress_without_tool_output`、`acp::progress_notification_projects_input_and_hides_output`、config 解析测试；Python 参考实现冻结，不含此项 |
 
 ## 对抗式审查：未开启的候选
 
@@ -71,9 +77,11 @@
 5. 未来新增桥内能力必须是默认 false 的环境变量（如 `CMUX_BRIDGE_ENABLE_<NAME>`），并在 `CAPABILITIES.md` 登记、在 Python/Rust 两侧同时实现、纳入差分测试。
 6. 任何能力失败都必须有可读的失败消息或保留原有失败路径，不静默成功。
 
+**已知差异（2026-12-28）：** `/cmux` 是 cc-connect 1.5.8 归属兼容的基线命令（默认可用，不是开关项）；`progress` 是默认关闭的桥内可选项，目前只在 Rust 生产运行时实现。Python 参考实现已冻结为 v1.5.5 基线差分 oracle（见 `cmux_bridge/REFERENCE_ONLY.md`），没有 `/cmux` 与 `progress`，因此第 5 条的“两侧同时实现”对这两个新增项尚未满足；切回 `--runtime python` 前必须知道这一点，若未来恢复 Python 运行时，先按本文件补齐对等实现与测试。
+
 ## 验证与开放问题
 
-- 已自动化验证（`tests/test_enable_production.py`）：默认配置禁用全部可选命令；`--enable` 只开启指定能力；非法能力被拒绝；TOML 可解析且基线命令未出现在 `disabled_commands`。
+- 已自动化验证（`tests/test_enable_production.py`）：默认配置禁用全部可选命令与新增内建 ID（`goal` `retry` `start` `bg` `fg`）；`--enable` 只开启指定能力；非法能力被拒绝；TOML 可解析且基线命令未出现在 `disabled_commands`；Rust 运行时注册 `cmux`、Python 运行时不注册；旧配置缺失新 ID / `cmux` 时 `--check` 给出警告。桥内 `progress` 的默认关闭与输入裁剪/输出隐藏由 Rust 单测覆盖。
 - 尚未在真实 cc-connect 会话里逐个发送 `/lang` `/quiet` `/name` `/whoami` `/skills` 验收；它们走 cc-connect 原命令路径，风险是配置/版本差异，不影响 Claude 会话。
 - 待补 spike：`/compress` 的回合结束信号、桥侧 usage 数据源、调度器（cron/timer）隔离测试、模型热切换。
 - 下一个负责人：后续新增能力先更新本文件的表格与安全不变量，再改 `OPTIONAL_CAPABILITIES` 或桥配置，最后跑 `cargo test` 与 Python 测试。

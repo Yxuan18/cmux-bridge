@@ -246,6 +246,93 @@ fn text_blocks(content: &Value, sep: &str) -> String {
     }
 }
 
+/// Tool progress extracted from transcript records for ACP session/update.
+/// We intentionally carry only tool identity, a bounded/redacted input (done
+/// at the ACP layer) and failure status — never tool result text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolEvent {
+    Use {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    Failed {
+        id: String,
+    },
+}
+
+/// Tool uses and failed tool results in one transcript record. Sidechain
+/// (subagent) records are skipped, matching final-answer extraction.
+pub fn tool_events(entry: &Value) -> Vec<ToolEvent> {
+    if truthy(entry.get("isSidechain")) {
+        return Vec::new();
+    }
+    let typ = entry.get("type").and_then(Value::as_str);
+    let Some(content) = entry
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match typ {
+        Some("assistant") => {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let input = block
+                    .get("input")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Default::default()));
+                out.push(ToolEvent::Use { id, name, input });
+            }
+        }
+        Some("user") => {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let id = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                if block
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    out.push(ToolEvent::Failed { id });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 pub fn assistant_text(msg: &Value) -> String {
     match msg.get("content") {
         Some(Value::String(s)) => s.trim().to_string(),

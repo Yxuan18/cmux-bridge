@@ -66,6 +66,37 @@ impl Drop for SessionLock {
     }
 }
 
+/// Blocking flock on `<state>/locks/<name>.lock`; returns the closure result.
+/// Used for small atomic JSON state files (pending claim, location cache).
+pub fn with_flock<T>(cfg: &Config, name: &str, f: impl FnOnce() -> T) -> Result<T, std::io::Error> {
+    let state = ensure_state_dir(cfg)?;
+    let locks = state.join("locks");
+    fs::create_dir_all(&locks)?;
+    let _ = fs::set_permissions(&locks, fs::Permissions::from_mode(0o700));
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let path = locks.join(format!("{}.lock", safe));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    let fd: OwnedFd = file.into();
+    let r = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let out = f();
+    unsafe {
+        libc::flock(fd.as_raw_fd(), libc::LOCK_UN);
+    }
+    Ok(out)
+}
+
 pub fn prompt_hash(session_id: &str, text: &str) -> String {
     let mut h = Sha256::new();
     h.update(session_id.as_bytes());

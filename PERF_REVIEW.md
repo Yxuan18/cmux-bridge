@@ -257,3 +257,10 @@ O1–O7 全部落地，未新增依赖、未加常驻进程、未改 cc-connect�
 - 原生协议不是 cmux 的稳定公开契约：已用能力探测 + 失败回退降低维护风险，但不保证未来 cmux 版本自动兼容；若 cmux 升级变更协议，行为回退到 CLI 路径（性能下降但语义不变）。
 - resume 之后的稳态 prompt 路径 cmux 子进程数：0（原为 3）；`session/resume` 与 `/list` 仍用 `cmux sessions list`（低频）。
 - 未做：transcript 索引/缓存、Tokio/async 运行时、修改 cc-connect/cmux。生产配置/二进制替换仍需用户确认后执行。
+
+## 11. 2026-12-28 增补：cc-connect v1.5.8 兼容修复（P0–P2）的路径与开销
+
+- **`session/resume` 不再重复 `cmux sessions list`**：`session/list` 已解析的会话写入短 TTL 位置缓存（`locations.json`，默认 120 秒，0600）；`session/resume` 使用前复核 pid 存活、进程名、macOS 内核启动时间、surface 的 `input_state` 与生命周期一致性，不符即回退完整 `find_live`。`rust/tests/blackbox.rs` 断言一次 `session/list` + `session/resume` + prompt + `/read` 全流程 `sessions` 子进程调用从 2 次降到 1 次；未做生产计时，按此前测量每次 `cmux sessions list` 约 10–20 ms 量级。缓存不用于 prompt 路径的实时校验。
+- **工具进度不增加轮询**：仍由原有的 `events.stream` / transcript kqueue 唤醒驱动；只在已读出的 transcript 条目里解析 `tool_use` / 失败 `tool_result`，按 id 去重并限制单轮 200 条。默认 `progress = "off"`，开启后每条工具事件一次 stdout JSON 写（`tool_call`/`tool_call_update`），不读取工具输出、不发文件内容。`submit_with_progress` 的 `progress = None` 路径与原路径相同。
+- **`/cmux list|claim`** 只在用户显式输入命令时运行：`/cmux list` 一次 `cmux sessions list` + 一次只读 session store 扫描（生产目录 3 个 JSON 文件，其中 2 个辅助文件按固定后缀跳过），不写 store、不发消息；`/cmux claim` 额外写一次 0600 原子文件。`session/new` 的归属复核一次 store 扫描 + 一次 `lookup`（含 `input_state`），失败不昂贵地 spawn。
+- **标题**在现有 40 字符预算内先保留状态徽章，不增加渲染开销。

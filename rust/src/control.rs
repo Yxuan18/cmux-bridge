@@ -8,6 +8,7 @@ use crate::state::{self, LockError, SessionLock};
 use crate::transcript;
 use crate::util::{log_event, run, tail_chars, truncate_chars, CmdOutput, RunError};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,21 @@ pub struct Outcome {
     /// The session resolved during this operation, when available. Carrying it
     /// avoids a second lookup solely to render the reply identity tag.
     pub live: Option<LiveSession>,
+}
+
+/// Live progress emitted while a turn runs (tool name + sanitized input, or
+/// failure status). Tool output text is never included.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProgressEvent {
+    ToolCall {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolFailed {
+        id: String,
+        name: String,
+    },
 }
 
 impl Outcome {
@@ -230,12 +246,24 @@ fn open_stream(cfg: &Config, tx: &Sender<Wake>) -> Option<EventStream> {
     EventStream::open(cfg, Some(seq), gen2, tx.clone()).ok()
 }
 
+#[allow(dead_code)]
 pub fn submit(
     cfg: &Config,
     session_id: &str,
     text: &str,
     cancel: Option<&Arc<CancelToken>>,
     hint: Option<&LiveSession>,
+) -> Outcome {
+    submit_with_progress(cfg, session_id, text, cancel, hint, None)
+}
+
+pub fn submit_with_progress(
+    cfg: &Config,
+    session_id: &str,
+    text: &str,
+    cancel: Option<&Arc<CancelToken>>,
+    hint: Option<&LiveSession>,
+    progress: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Outcome {
     let text = text.trim();
     if text.is_empty() {
@@ -258,7 +286,7 @@ pub fn submit(
             )
         }
     };
-    let result = submit_locked(cfg, session_id, text, cancel, hint);
+    let result = submit_locked(cfg, session_id, text, cancel, hint, progress);
     drop(lock);
     match result {
         Ok(o) => o,
@@ -273,6 +301,7 @@ fn submit_locked(
     text: &str,
     cancel: Option<&Arc<CancelToken>>,
     hint: Option<&LiveSession>,
+    mut progress: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<Outcome, RunError> {
     let lk = match discovery::lookup(cfg, session_id, hint, true) {
         Ok(l) => l,
@@ -420,6 +449,7 @@ fn submit_locked(
             rx,
             cancel,
             text,
+            progress.take(),
         ))
     })();
     drop(stream);
@@ -481,9 +511,19 @@ fn drain_entries(path: &str, offset: &mut u64) -> Vec<Value> {
     new
 }
 
-fn check_entries(entries: &[Value], text: &str, acked: &mut bool) -> Option<Outcome> {
+fn check_entries(
+    entries: &[Value],
+    text: &str,
+    acked: &mut bool,
+    prog: &mut ToolProgress,
+) -> Option<Outcome> {
     if !*acked && ack_in(entries, text) {
         *acked = true;
+    }
+    // Only progress from the current turn (after the prompt was acknowledged),
+    // and before the final answer is returned in this batch.
+    if *acked {
+        prog.feed(entries);
     }
     final_text(entries).map(|fin| Outcome::new(true, "OK", fin))
 }
@@ -494,6 +534,7 @@ fn probe_turn(
     offset: &mut u64,
     text: &str,
     acked: &mut bool,
+    prog: &mut ToolProgress,
 ) -> Option<Outcome> {
     let ist2 = discovery::input_state(cfg, &live.surface_id);
     if let Some(i) = &ist2 {
@@ -508,7 +549,65 @@ fn probe_turn(
         }
     }
     let entries = drain_entries(&live.transcript_path, offset);
-    check_entries(&entries, text, acked)
+    check_entries(&entries, text, acked, prog)
+}
+
+/// Dedupes tool events within one turn and forwards at most 200 updates.
+struct ToolProgress<'a> {
+    sink: Option<&'a mut dyn FnMut(ProgressEvent)>,
+    names: HashMap<String, String>,
+    seen_use: HashSet<String>,
+    seen_failed: HashSet<String>,
+    emitted: usize,
+}
+
+impl<'a> ToolProgress<'a> {
+    fn new(sink: Option<&'a mut dyn FnMut(ProgressEvent)>) -> Self {
+        ToolProgress {
+            sink,
+            names: HashMap::new(),
+            seen_use: HashSet::new(),
+            seen_failed: HashSet::new(),
+            emitted: 0,
+        }
+    }
+
+    fn emit(&mut self, ev: ProgressEvent) {
+        if self.emitted >= 200 {
+            return;
+        }
+        if let Some(cb) = self.sink.as_mut() {
+            self.emitted += 1;
+            (**cb)(ev);
+        }
+    }
+
+    fn feed(&mut self, entries: &[Value]) {
+        if self.sink.is_none() || self.emitted >= 200 {
+            return;
+        }
+        for entry in entries {
+            for ev in transcript::tool_events(entry) {
+                match ev {
+                    transcript::ToolEvent::Use { id, name, input } => {
+                        if !self.seen_use.insert(id.clone()) {
+                            continue;
+                        }
+                        self.names.insert(id.clone(), name.clone());
+                        self.emit(ProgressEvent::ToolCall { id, name, input });
+                    }
+                    transcript::ToolEvent::Failed { id } => {
+                        if !self.seen_failed.insert(id.clone()) {
+                            continue;
+                        }
+                        if let Some(name) = self.names.get(&id).cloned() {
+                            self.emit(ProgressEvent::ToolFailed { id, name });
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Wait for the turn to end. Event-driven: the cmux events stream wakes on
@@ -527,7 +626,9 @@ fn wait_turn(
     rx: Receiver<Wake>,
     cancel: Option<&Arc<CancelToken>>,
     text: &str,
+    progress: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Outcome {
+    let mut prog = ToolProgress::new(progress);
     let start = Instant::now();
     let ack_deadline = start + Duration::from_secs_f64(cfg.ack_timeout.max(0.0));
     let deadline = start + Duration::from_secs_f64(cfg.turn_timeout.max(0.0));
@@ -545,7 +646,7 @@ fn wait_turn(
     }
 
     let initial = drain_entries(&path, &mut offset);
-    if let Some(p) = check_entries(&initial, text, &mut acked) {
+    if let Some(p) = check_entries(&initial, text, &mut acked, &mut prog) {
         if let Some(w) = watch.as_mut() {
             w.stop();
         }
@@ -591,7 +692,8 @@ fn wait_turn(
             Ok(w) => w,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !hooked {
-                    if let Some(p) = probe_turn(cfg, live, &mut offset, text, &mut acked) {
+                    if let Some(p) = probe_turn(cfg, live, &mut offset, text, &mut acked, &mut prog)
+                    {
                         return p;
                     }
                 }
@@ -610,7 +712,7 @@ fn wait_turn(
             }
             Wake::File => {
                 let entries = drain_entries(&path, &mut offset);
-                if let Some(p) = check_entries(&entries, text, &mut acked) {
+                if let Some(p) = check_entries(&entries, text, &mut acked, &mut prog) {
                     return p;
                 }
             }
@@ -637,7 +739,7 @@ fn wait_turn(
                 }
                 if name == EV_FILE {
                     let entries = drain_entries(&path, &mut offset);
-                    if let Some(p) = check_entries(&entries, text, &mut acked) {
+                    if let Some(p) = check_entries(&entries, text, &mut acked, &mut prog) {
                         return p;
                     }
                     continue;
@@ -654,7 +756,7 @@ fn wait_turn(
                         // the Stop hook can fire a hair before the transcript line is flushed
                         for attempt in 0..3 {
                             let entries = drain_entries(&path, &mut offset);
-                            if let Some(p) = check_entries(&entries, text, &mut acked) {
+                            if let Some(p) = check_entries(&entries, text, &mut acked, &mut prog) {
                                 return p;
                             }
                             if attempt < 2 {
@@ -667,7 +769,9 @@ fn wait_turn(
                     | "agent.hook.PermissionRequest"
                     | "agent.hook.Notification"
                     | "notification.created" => {
-                        if let Some(p) = probe_turn(cfg, live, &mut offset, text, &mut acked) {
+                        if let Some(p) =
+                            probe_turn(cfg, live, &mut offset, text, &mut acked, &mut prog)
+                        {
                             if p.code == "DIALOG_OPEN" {
                                 return p;
                             }
@@ -1028,6 +1132,7 @@ esac
             rx,
             None,
             "hello",
+            None,
         );
         t.join().unwrap();
         assert!(out.ok);
@@ -1069,6 +1174,7 @@ esac
             rx,
             None,
             "hello",
+            None,
         );
         t.join().unwrap();
         assert!(out.ok, "{:?}", out);
@@ -1099,6 +1205,7 @@ esac
             rx,
             None,
             "hello",
+            None,
         );
         assert!(!out.ok);
         assert_eq!(out.code, "NO_TEXT");
@@ -1128,6 +1235,7 @@ esac
             rx,
             Some(&cancel),
             "hello",
+            None,
         );
         assert!(!out.ok);
         assert_eq!(out.code, "CANCELLED");
@@ -1155,6 +1263,7 @@ esac
             rx,
             None,
             "hello",
+            None,
         );
         assert!(!out.ok);
         assert_eq!(out.code, "DIALOG_OPEN");
@@ -1379,5 +1488,68 @@ esac
             log
         );
         assert!(log.contains("rpc surface.input_state"), "{}", log);
+    }
+
+    #[test]
+    fn submit_emits_tool_progress_without_tool_output() {
+        let env = setup("PONG", "idle", "idle", "empty");
+        let tool_use = json!({
+            "type": "assistant", "uuid": "a0",
+            "message": {"role": "assistant", "stop_reason": "tool_use", "content": [
+                {"type": "text", "text": "checking"},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "echo hi", "description": "run"}}
+            ]}
+        });
+        let tool_result = json!({
+            "type": "user", "uuid": "u2",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "SECRET-OUTPUT"}
+            ]}
+        });
+        write_file(
+            &env.dir.join("paste_line.jsonl"),
+            &format!(
+                "{}\n{}\n{}\n{}\n",
+                user_line("hello"),
+                tool_use,
+                tool_result,
+                assistant_line("PONG")
+            ),
+        );
+        let mut events: Vec<ProgressEvent> = Vec::new();
+        let mut cb = |ev: ProgressEvent| events.push(ev);
+        let hint = env.live.clone();
+        let cancel = CancelToken::new();
+        let out = submit_with_progress(
+            &env.cfg,
+            SID,
+            "hello",
+            Some(&cancel),
+            Some(&hint),
+            Some(&mut cb),
+        );
+        assert!(out.ok, "{:?}", out);
+        assert_eq!(out.text, "PONG");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ProgressEvent::ToolCall { id, name, input }
+                    if id == "toolu_1" && name == "Bash"
+                        && input.get("command").and_then(Value::as_str) == Some("echo hi")
+            )),
+            "{:?}",
+            events
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ProgressEvent::ToolFailed { id, name } if id == "toolu_1" && name == "Bash"
+            )),
+            "{:?}",
+            events
+        );
+        // Tool output text is never carried in ProgressEvent.
+        let dbg = format!("{:?}", events);
+        assert!(!dbg.contains("SECRET-OUTPUT"), "{}", dbg);
     }
 }

@@ -74,10 +74,12 @@ OPTIONAL_CAPABILITIES = {
 ALL_BUILTINS = [
     "new", "list", "switch", "name", "current", "status", "usage", "history",
     "allow", "model", "reasoning", "mode", "lang", "quiet", "provider", "memory",
-    "cron", "timer", "heartbeat", "compress", "stop", "cancel", "help", "version",
-    "commands", "skills", "config", "doctor", "upgrade", "restart", "alias",
-    "delete", "bind", "search", "shell", "show", "dir", "tts", "workspace",
-    "whoami", "web", "diff", "ps",
+    "cron", "timer", "heartbeat", "compress", "goal", "retry", "stop", "cancel",
+    "help", "start", "version", "commands", "skills", "config", "doctor",
+    "upgrade", "restart", "alias", "delete", "bind", "search", "shell", "show",
+    "dir", "tts", "workspace", "whoami", "web", "diff", "ps",
+    # cc-connect 1.5.8: canonical ids for /background,/bg and /foreground,/fg
+    "bg", "fg",
 ]
 DISABLED = [c for c in ALL_BUILTINS if c not in KEEP]
 
@@ -97,7 +99,11 @@ def _toml_array(items: list[str]) -> str:
 
 def _user_ids_from_store(sessions_dir: Path, project: str) -> tuple[str, str]:
     """Return (feishu_open_id, chat_id) recorded by cc-connect for this project."""
-    files = sorted(sessions_dir.glob(f"{project}_*.json"))
+    files = sorted(
+        f
+        for f in sessions_dir.glob(f"{project}_*.json")
+        if not f.name.endswith(("-task-status.json", "-replay-claims.json"))
+    )
     if not files:
         raise Refuse(f"no session store {project}_*.json in {sessions_dir}")
     found: list[tuple[str, str]] = []
@@ -228,6 +234,17 @@ def build_config(
         'description = "重载桥配置或新版本（下一条消息生效）"',
         'prompt = "/reload {{args}}"',
         "",
+    ]
+    if runtime == "rust":
+        lines += [
+            "# /cmux 列出全部会话并接管 cc-connect 1.5.8+ 未跟踪的会话（不发给 Claude）。",
+            "[[commands]]",
+            'name = "cmux"',
+            'description = "列出全部 cmux 会话并接管未跟踪的会话"',
+            'prompt = "/cmux {{args}}"',
+            "",
+        ]
+    lines += [
         "[[projects]]",
         f"name = {_toml_str(project)}",
         "inject_sender = false",
@@ -338,6 +355,39 @@ def preflight(runtime: str = "rust") -> str:
     return f"preflight 通过（{label}）：initialize + session/list → 现在有 {n} 个可接管的 cmux 会话"
 
 
+def _wired_warnings(data: dict, proj: dict) -> list[str]:
+    warnings: list[str] = []
+    disabled = set(proj.get("disabled_commands") or [])
+    optional = {
+        cmd
+        for meta in OPTIONAL_CAPABILITIES.values()
+        for cmd in meta["commands"]
+    }
+    unowned = [
+        c
+        for c in ALL_BUILTINS
+        if c not in BASE_COMMANDS and c not in optional and c not in disabled
+    ]
+    if unowned:
+        warnings.append(
+            "未禁用/未归类的新内置命令："
+            + ", ".join(unowned)
+            + "（建议重新运行 --apply 并重启 cc-connect）"
+        )
+    agent = proj.get("agent") or {}
+    opts = agent.get("options") or {}
+    is_python = "cmux_bridge.acp_server" in [str(a) for a in (opts.get("args") or [])]
+    has_cmux = any(
+        isinstance(c, dict) and c.get("name") == "cmux"
+        for c in (data.get("commands") or [])
+    )
+    if not has_cmux and not is_python:
+        warnings.append(
+            "缺少自定义命令注册：cmux（/cmux 仍可用，但 cc-connect 会先提示“不是 cc-connect 命令”；重新运行 --apply 可补上）"
+        )
+    return warnings
+
+
 def check_wired(config_path: Path, project: str) -> str:
     """Tell whether the live config already points at cmux-bridge."""
     data = _load_current(config_path)
@@ -356,11 +406,12 @@ def check_wired(config_path: Path, project: str) -> str:
         if meta["commands"] and all(c not in disabled for c in meta["commands"])
     ]
     caps = f"；可选能力已开启：{', '.join(enabled_opts)}" if enabled_opts else "；可选能力均未开启"
+    warn = "".join(f"\n⚠️ {w}" for w in _wired_warnings(data, proj))
     if agent.get("type") == "acp" and (cmd == str(RUST_BIN) or (cmd and Path(cmd).name == "cmux-bridge")):
-        return f"已指向 cmux-bridge（Rust 二进制，agent=acp，cmd={cmd}）{caps}"
+        return f"已指向 cmux-bridge（Rust 二进制，agent=acp，cmd={cmd}）{caps}{warn}"
     if agent.get("type") == "acp" and "cmux_bridge.acp_server" in args:
-        return f"已指向 cmux-bridge（Python 版，agent=acp，cmd={cmd}）{caps}"
-    return f"还没有指向 cmux-bridge（现在是 agent={agent.get('type')!r}）→ 运行 --apply{caps}"
+        return f"已指向 cmux-bridge（Python 版，agent=acp，cmd={cmd}）{caps}{warn}"
+    return f"还没有指向 cmux-bridge（现在是 agent={agent.get('type')!r}）→ 运行 --apply{caps}{warn}"
 
 
 def main(argv: list[str]) -> int:

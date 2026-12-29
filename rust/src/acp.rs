@@ -5,12 +5,14 @@
 //! session/cancel. session/new creates a new workspace in cmux running Claude
 //! Code; the bridge never spawns claude directly outside cmux.
 
+use crate::claim;
 use crate::config::{Config, ConfigStore};
 use crate::control::{self, CancelToken, Outcome};
 use crate::discovery::{self, LiveSession};
+use crate::location_cache;
 use crate::messages;
 use crate::util::{ensure_state_dir, log_event, truncate_chars};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -235,6 +237,32 @@ impl AcpServer {
         );
     }
 
+    /// Emit one tool progress update while a turn runs. Only the tool name
+    /// and a projected, bounded input are sent; tool output content is never
+    /// forwarded to the chat platform.
+    fn emit_progress(&self, session_id: &str, ev: &control::ProgressEvent) {
+        let update = match ev {
+            control::ProgressEvent::ToolCall { id, name, input } => json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": name,
+                "kind": progress_kind(name),
+                "status": "in_progress",
+                "rawInput": progress_input(name, input),
+            }),
+            control::ProgressEvent::ToolFailed { id, name } => json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "title": name,
+                "status": "failed",
+            }),
+        };
+        self.notify(
+            "session/update",
+            json!({"sessionId": session_id, "update": update}),
+        );
+    }
+
     /// Optionally append one session identity line to a successful reply.
     fn decorate_reply(
         &self,
@@ -374,39 +402,7 @@ impl AcpServer {
             }
             "session/list" => self.handle_list(&mid),
             "session/resume" | "session/load" => self.handle_resume(&mid, params),
-            "session/new" => {
-                let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
-                let cfg = self.cfg();
-                match discovery::spawn_session(&cfg, cwd) {
-                    Ok(live) => {
-                        let sid = live.session_id.clone();
-                        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
-                        self.hints
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(sid.clone(), live);
-                        *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        log_event(
-                            &cfg,
-                            "acp_new_spawned",
-                            json!({"session": truncate_chars(&sid, 8)}),
-                        );
-                        self.reply_result(&mid, json!({"sessionId": sid}));
-                    }
-                    Err(e) => {
-                        log_event(
-                            &cfg,
-                            "acp_new_failed",
-                            json!({"detail": truncate_chars(&e.0, 200)}),
-                        );
-                        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) =
-                            UNBOUND_SID.to_string();
-                        *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(messages::new_session_failed());
-                        self.reply_result(&mid, json!({"sessionId": UNBOUND_SID}));
-                    }
-                }
-            }
+            "session/new" => self.handle_new(&mid, params),
             "session/prompt" => {
                 let srv = self.clone();
                 let mid2 = mid.clone();
@@ -427,6 +423,276 @@ impl AcpServer {
     }
 
     // ---- handlers --------------------------------------------------------
+    fn reply_unbound(&self, mid: &Value, msg: String) {
+        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = UNBOUND_SID.to_string();
+        *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        self.reply_result(mid, json!({"sessionId": UNBOUND_SID}));
+    }
+
+    /// ACP session/new: either adopt the pending `/cmux claim` target through
+    /// cc-connect's own new-session path, or spawn a new cmux workspace. A
+    /// pending claim that fails validation never falls back to spawning.
+    fn handle_new(&self, mid: &Value, params: &Value) {
+        let cfg = self.cfg();
+        match claim::take_pending(&cfg) {
+            Err(_) => {
+                log_event(
+                    &cfg,
+                    "acp_new_claim_failed",
+                    json!({"reason": "bad_record"}),
+                );
+                self.reply_unbound(mid, messages::cmux_claim_bad_record());
+                return;
+            }
+            Ok(Some(pending)) => {
+                let short = claim::short_code(&pending.session_id);
+                match claim::tracked_session_ids(&cfg) {
+                    Err(_) => {
+                        log_event(
+                            &cfg,
+                            "acp_new_claim_failed",
+                            json!({"reason": "store_unreadable"}),
+                        );
+                        self.reply_unbound(mid, messages::cmux_claim_store_failed_no_new());
+                        return;
+                    }
+                    Ok(ids) => {
+                        if ids.contains(&pending.session_id.to_ascii_lowercase()) {
+                            log_event(
+                                &cfg,
+                                "acp_new_claim_failed",
+                                json!({"reason": "now_tracked"}),
+                            );
+                            self.reply_unbound(mid, messages::cmux_claim_tracked_no_new(&short));
+                            return;
+                        }
+                    }
+                }
+                let lk = match discovery::lookup(&cfg, &pending.session_id, None, true) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log_event(
+                            &cfg,
+                            "acp_new_claim_failed",
+                            json!({"reason": "lookup_error", "detail": truncate_chars(&e.0, 160)}),
+                        );
+                        self.reply_unbound(
+                            mid,
+                            messages::cmux_claim_lookup_failed(&truncate_chars(&e.0, 120)),
+                        );
+                        return;
+                    }
+                };
+                let Some(live) = lk.live else {
+                    log_event(&cfg, "acp_new_claim_failed", json!({"reason": "gone"}));
+                    self.reply_unbound(mid, messages::cmux_claim_gone_no_new(&short));
+                    return;
+                };
+                if live.surface_id != pending.surface_id {
+                    log_event(
+                        &cfg,
+                        "acp_new_claim_failed",
+                        json!({"reason": "surface_changed"}),
+                    );
+                    self.reply_unbound(mid, messages::cmux_claim_gone_no_new(&live.name));
+                    return;
+                }
+                let idle_state = lk
+                    .ist
+                    .as_ref()
+                    .map(|i| {
+                        i.get("state").and_then(Value::as_str) == Some("empty")
+                            && i.get("lifecycle").and_then(Value::as_str) == Some("idle")
+                    })
+                    .unwrap_or(false);
+                if !idle_state || live.state != "等待输入" {
+                    log_event(&cfg, "acp_new_claim_failed", json!({"reason": "not_idle"}));
+                    self.reply_unbound(
+                        mid,
+                        messages::cmux_claim_not_idle_no_new(&live.name, &live.state),
+                    );
+                    return;
+                }
+                let sid = live.session_id.clone();
+                *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
+                self.hints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid.clone(), live);
+                *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                log_event(
+                    &cfg,
+                    "acp_new_claimed",
+                    json!({"session": truncate_chars(&sid, 8)}),
+                );
+                self.reply_result(mid, json!({"sessionId": sid}));
+                return;
+            }
+            Ok(None) => {}
+        }
+
+        let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+        match discovery::spawn_session(&cfg, cwd) {
+            Ok(live) => {
+                let sid = live.session_id.clone();
+                *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
+                self.hints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid.clone(), live);
+                *self.spawn_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                log_event(
+                    &cfg,
+                    "acp_new_spawned",
+                    json!({"session": truncate_chars(&sid, 8)}),
+                );
+                self.reply_result(mid, json!({"sessionId": sid}));
+            }
+            Err(e) => {
+                log_event(
+                    &cfg,
+                    "acp_new_failed",
+                    json!({"detail": truncate_chars(&e.0, 200)}),
+                );
+                self.reply_unbound(mid, messages::new_session_failed());
+            }
+        }
+    }
+
+    /// Handle bridge-local `/cmux` commands (never sent to Claude).
+    fn cmux_command(
+        &self,
+        cfg: &Config,
+        current_sid: &str,
+        text: &str,
+    ) -> (bool, String, &'static str) {
+        let rest = text.strip_prefix("/cmux").unwrap_or("").trim();
+        let mut parts = rest.split_whitespace();
+        let sub = parts.next().unwrap_or("list");
+        match sub {
+            "list" => {
+                if parts.next().is_some() {
+                    return (false, messages::cmux_usage(), "list");
+                }
+                let live = match discovery::list_live_sessions(cfg, true) {
+                    Ok(v) => v,
+                    Err(e) => return (false, messages::list_unavailable(&e.0), "list"),
+                };
+                if live.is_empty() {
+                    return (true, messages::cmux_list_empty(), "list");
+                }
+                let tracked = claim::tracked_session_ids(cfg);
+                let mut lines = vec![messages::cmux_list_header(live.len())];
+                for (i, s) in live.iter().enumerate() {
+                    let code = claim::short_code(&s.session_id);
+                    let tag = if s.session_id.eq_ignore_ascii_case(current_sid) {
+                        "当前"
+                    } else {
+                        match &tracked {
+                            Ok(ids) if ids.contains(&s.session_id.to_ascii_lowercase()) => "已跟踪",
+                            Ok(_) => "可接管",
+                            Err(_) => "归属未知",
+                        }
+                    };
+                    lines.push(messages::cmux_list_line(
+                        i + 1,
+                        &s.name,
+                        &s.state,
+                        &code,
+                        tag,
+                    ));
+                }
+                lines.push(String::new());
+                if tracked.is_err() {
+                    lines.push(messages::cmux_list_store_warn());
+                }
+                lines.push(messages::cmux_list_hint());
+                (true, lines.join("\n"), "list")
+            }
+            "claim" => {
+                let sel = match parts.next() {
+                    Some(s) if !s.is_empty() && parts.next().is_none() => s,
+                    _ => return (false, messages::cmux_claim_usage(), "claim"),
+                };
+                let live = match discovery::list_live_sessions(cfg, true) {
+                    Ok(v) => v,
+                    Err(e) => return (false, messages::list_unavailable(&e.0), "claim"),
+                };
+                let target = match claim::select_by_prefix(&live, sel) {
+                    Ok(s) => s,
+                    Err(claim::SelectError::Invalid) => {
+                        return (false, messages::cmux_claim_bad_selector(), "claim")
+                    }
+                    Err(claim::SelectError::None) => {
+                        return (false, messages::cmux_claim_not_found(), "claim")
+                    }
+                    Err(claim::SelectError::Ambiguous) => {
+                        return (false, messages::cmux_claim_ambiguous(), "claim")
+                    }
+                };
+                if target.state != "等待输入" {
+                    return (
+                        false,
+                        messages::cmux_claim_not_idle(&target.name, &target.state),
+                        "claim",
+                    );
+                }
+                let tracked = match claim::tracked_session_ids(cfg) {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        log_event(cfg, "claim_store_unreadable", json!({}));
+                        return (false, messages::cmux_claim_store_unreadable(), "claim");
+                    }
+                };
+                if tracked.contains(&target.session_id.to_ascii_lowercase()) {
+                    return (false, messages::cmux_claim_tracked(&target.name), "claim");
+                }
+                if let Err(e) = claim::write_pending(cfg, &target.session_id, &target.surface_id) {
+                    log_event(
+                        cfg,
+                        "claim_save_failed",
+                        json!({"detail": truncate_chars(&e, 120)}),
+                    );
+                    return (false, messages::cmux_claim_save_failed(), "claim");
+                }
+                log_event(
+                    cfg,
+                    "claim_saved",
+                    json!({
+                        "session": truncate_chars(&target.session_id, 8),
+                        "surface": target.surface_id
+                    }),
+                );
+                (
+                    true,
+                    messages::cmux_claim_ready(
+                        &target.name,
+                        &claim::short_code(&target.session_id),
+                        cfg.claim_ttl,
+                    ),
+                    "claim",
+                )
+            }
+            "cancel" => {
+                if parts.next().is_some() {
+                    return (false, messages::cmux_usage(), "cancel");
+                }
+                match claim::clear_pending(cfg) {
+                    Ok(had) => (true, messages::cmux_cancel_done(had), "cancel"),
+                    Err(e) => {
+                        log_event(
+                            cfg,
+                            "claim_clear_failed",
+                            json!({"detail": truncate_chars(&e, 120)}),
+                        );
+                        (false, messages::cmux_claim_cancel_failed(), "cancel")
+                    }
+                }
+            }
+            _ => (false, messages::cmux_usage(), "unknown"),
+        }
+    }
+
     fn handle_list(&self, mid: &Value) {
         let cfg = self.cfg();
         match discovery::list_live_sessions(&cfg, true) {
@@ -439,6 +705,13 @@ impl AcpServer {
                 self.reply_error(mid, -32000, &messages::list_unavailable(&e.0));
             }
             Ok(live) => {
+                if let Err(e) = location_cache::remember_many(&cfg, &live) {
+                    log_event(
+                        &cfg,
+                        "location_cache_write_failed",
+                        json!({"detail": truncate_chars(&e, 160)}),
+                    );
+                }
                 let sessions: Vec<Value> = live
                     .iter()
                     .map(|s| {
@@ -470,7 +743,7 @@ impl AcpServer {
             return;
         }
         let cfg = self.cfg();
-        let live = match discovery::find_live(&cfg, sid) {
+        let live = match location_cache::find_live_cached(&cfg, sid) {
             Err(e) => {
                 self.reply_error(mid, -32000, &messages::list_unavailable(&e.0));
                 return;
@@ -524,6 +797,28 @@ impl AcpServer {
 
         if text == "/reload" {
             self.handle_reload(&mid, &sid, &cfg, cfg_changed, cfg_err);
+            return;
+        }
+
+        if text == "/cmux" || text.starts_with("/cmux ") {
+            let emit_sid = if sid.is_empty() {
+                UNBOUND_SID.to_string()
+            } else {
+                sid.clone()
+            };
+            let (ok, reply, action) = self.cmux_command(&cfg, &sid, &text);
+            let msg = if ok {
+                reply
+            } else {
+                format!("⚠️ {}", reply)
+            };
+            self.emit_text(&emit_sid, &msg);
+            self.reply_result(&mid, json!({"stopReason": "end_turn"}));
+            log_event(
+                &cfg,
+                "acp_cmux_command",
+                json!({"action": action, "ok": ok, "session": truncate_chars(&sid, 8)}),
+            );
             return;
         }
 
@@ -592,8 +887,26 @@ impl AcpServer {
             .unwrap_or_else(|e| e.into_inner())
             .get(&sid)
             .cloned();
+        let srv_prog = self;
+        let sid_prog = sid.clone();
+        let mut on_progress = move |ev: control::ProgressEvent| {
+            srv_prog.emit_progress(&sid_prog, &ev);
+        };
+        let progress_opt: Option<&mut dyn FnMut(control::ProgressEvent)> =
+            if cfg.progress == "tools" {
+                Some(&mut on_progress)
+            } else {
+                None
+            };
         let out: Outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            control::submit(&cfg, &sid, &text, Some(&cancel), hint.as_ref())
+            control::submit_with_progress(
+                &cfg,
+                &sid,
+                &text,
+                Some(&cancel),
+                hint.as_ref(),
+                progress_opt,
+            )
         })) {
             Ok(o) => o,
             Err(_) => {
@@ -703,6 +1016,129 @@ impl AcpServer {
             self.request_exit("manual_reload");
         }
     }
+}
+
+fn first_str<'a>(obj: Option<&'a Map<String, Value>>, keys: &[&str]) -> Option<&'a str> {
+    let obj = obj?;
+    for k in keys {
+        if let Some(v) = obj.get(*k).and_then(Value::as_str) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn put_truncated(out: &mut Map<String, Value>, key: &str, val: &str, max: usize) {
+    let t = truncate_chars(val.trim(), max);
+    if !t.is_empty() {
+        out.insert(key.to_string(), Value::String(t));
+    }
+}
+
+fn progress_kind(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "bash" | "shell" => "execute",
+        "read" => "read",
+        "write" | "edit" | "multiedit" | "notebookedit" => "edit",
+        "grep" | "glob" => "search",
+        "webfetch" => "fetch",
+        "websearch" => "search",
+        _ => "other",
+    }
+}
+
+/// Project a tool's JSON input down to bounded, non-content fields so cc-connect
+/// can render progress without receiving file contents, edit replacements, or
+/// arbitrary tool arguments. Never returns unbounded strings.
+fn progress_input(name: &str, input: &Value) -> Value {
+    let obj = input.as_object();
+    let n = name.to_ascii_lowercase();
+    let mut out = Map::new();
+    match n.as_str() {
+        "bash" | "shell" => {
+            if let Some(cmd) = first_str(obj, &["command", "CommandLine", "Command"]) {
+                put_truncated(&mut out, "command", cmd, 600);
+            }
+            if let Some(d) = first_str(obj, &["description", "Description"]) {
+                put_truncated(&mut out, "description", d, 160);
+            }
+        }
+        "read" | "write" | "edit" | "multiedit" | "notebookedit" => {
+            if let Some(p) = first_str(
+                obj,
+                &[
+                    "file_path",
+                    "filePath",
+                    "FilePath",
+                    "path",
+                    "Path",
+                    "notebook_path",
+                ],
+            ) {
+                put_truncated(&mut out, "file_path", p, 300);
+            }
+        }
+        "grep" | "glob" => {
+            if let Some(v) = first_str(obj, &["pattern"]) {
+                put_truncated(&mut out, "pattern", v, 200);
+            }
+            if let Some(v) = first_str(obj, &["path", "Path"]) {
+                put_truncated(&mut out, "path", v, 300);
+            }
+            if let Some(v) = first_str(obj, &["glob"]) {
+                put_truncated(&mut out, "glob", v, 120);
+            }
+        }
+        "webfetch" => {
+            if let Some(v) = first_str(obj, &["url", "Url"]) {
+                put_truncated(&mut out, "url", v, 300);
+            }
+        }
+        "websearch" => {
+            if let Some(v) = first_str(obj, &["query", "Query"]) {
+                put_truncated(&mut out, "query", v, 200);
+            }
+        }
+        "task" | "agent" => {
+            if let Some(v) = first_str(obj, &["description", "Description"]) {
+                put_truncated(&mut out, "description", v, 160);
+            }
+            if let Some(v) = first_str(obj, &["subagent_type", "subagentType"]) {
+                put_truncated(&mut out, "subagent_type", v, 80);
+            }
+        }
+        "todowrite" => {
+            if let Some(arr) = obj.and_then(|o| o.get("todos")).and_then(Value::as_array) {
+                let mut items: Vec<Value> = Vec::new();
+                for t in arr.iter().take(30) {
+                    let Some(to) = t.as_object() else { continue };
+                    let Some(content) = to.get("content").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let content = truncate_chars(content.trim(), 160);
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let status =
+                        truncate_chars(to.get("status").and_then(Value::as_str).unwrap_or(""), 20);
+                    items.push(json!({"content": content, "status": status}));
+                }
+                if !items.is_empty() {
+                    out.insert("todos".to_string(), Value::Array(items));
+                }
+            }
+        }
+        _ => {
+            if let Some(d) = first_str(obj, &["description", "Description", "title", "Title"]) {
+                put_truncated(&mut out, "description", d, 160);
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 fn strip_sender_prefix(s: &str) -> String {
@@ -1462,5 +1898,203 @@ esac
         srv.maybe_auto_reload();
         assert!(srv.stop.load(Ordering::Relaxed));
         assert!(buf.lock().unwrap().is_empty());
+    }
+
+    fn new_srv(cfg: &Config) -> (Arc<AcpServer>, Arc<Mutex<Vec<u8>>>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let srv = Arc::new(AcpServer::with_writer(
+            Arc::new(cfg.clone()),
+            Box::new(SharedBuf(buf.clone())),
+        ));
+        (srv, buf)
+    }
+
+    fn feed_req(srv: &Arc<AcpServer>, mid: i64, method: &str, params: Value) {
+        srv.feed_line(
+            &json!({"jsonrpc": "2.0", "id": mid, "method": method, "params": params}).to_string(),
+        );
+    }
+
+    fn wait_resp(buf: &Arc<Mutex<Vec<u8>>>, mid: i64, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let b = buf.lock().unwrap();
+                let txt = String::from_utf8_lossy(&b);
+                for line in txt.lines() {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if v.get("id").and_then(Value::as_i64) == Some(mid)
+                            && (v.get("result").is_some() || v.get("error").is_some())
+                        {
+                            return v;
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("timeout waiting for id={}", mid);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn buf_texts(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<String> {
+        let b = buf.lock().unwrap();
+        String::from_utf8_lossy(&b)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|m| {
+                m.pointer("/params/update/content/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cmux_list_and_claim_then_session_new_adopts_existing() {
+        let h = harness(true, Some("PONG"));
+        h.req(
+            70,
+            "session/prompt",
+            json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "/cmux list"}]}),
+        );
+        let r = h.response(70, Duration::from_secs(3));
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        let list_msg = h.chunks().last().cloned().unwrap();
+        assert!(list_msg.contains("可接管"), "{}", list_msg);
+        assert!(list_msg.contains("11111111"), "{}", list_msg);
+
+        h.req(
+            71,
+            "session/prompt",
+            json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "/cmux claim 11111111"}]}),
+        );
+        let _ = h.response(71, Duration::from_secs(3));
+        let claim_msg = h.chunks().last().cloned().unwrap();
+        assert!(claim_msg.contains("已选定"), "{}", claim_msg);
+        assert!(claim_msg.contains("/new"), "{}", claim_msg);
+        assert!(h.cfg.state_dir.join("pending_claim.json").exists());
+        let log = std::fs::read_to_string(h.dir.join("log")).unwrap_or_default();
+        assert!(!log.contains("paste"), "commands must not paste: {}", log);
+
+        // A fresh ACP child consumes the pending claim in session/new and
+        // returns the existing cmux session id instead of spawning a workspace.
+        let (srv2, buf2) = new_srv(&h.cfg);
+        feed_req(&srv2, 1, "session/new", json!({"cwd": "/tmp"}));
+        let r = wait_resp(&buf2, 1, Duration::from_secs(5));
+        assert_eq!(r["result"]["sessionId"], SID);
+        let log2 = std::fs::read_to_string(h.dir.join("log")).unwrap_or_default();
+        assert!(!log2.contains("new-workspace"), "must not spawn: {}", log2);
+        assert!(!h.cfg.state_dir.join("pending_claim.json").exists());
+
+        feed_req(
+            &srv2,
+            2,
+            "session/prompt",
+            json!({"sessionId": SID, "prompt": [{"type": "text", "text": "hello"}]}),
+        );
+        let r = wait_resp(&buf2, 2, Duration::from_secs(5));
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        assert!(buf_texts(&buf2).iter().any(|t| t == "PONG"));
+    }
+
+    #[test]
+    fn cmux_claim_refuses_tracked_session() {
+        let h = harness(true, None);
+        std::fs::create_dir_all(&h.cfg.cc_sessions_dir).unwrap();
+        write_file(
+            &h.cfg.cc_sessions_dir.join("sec_test.json"),
+            &json!({"sessions": {"s1": {"agent_session_id": SID}}}).to_string(),
+        );
+        h.req(
+            72,
+            "session/prompt",
+            json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "/cmux list"}]}),
+        );
+        let _ = h.response(72, Duration::from_secs(3));
+        let list_msg = h.chunks().last().cloned().unwrap();
+        assert!(list_msg.contains("已跟踪"), "{}", list_msg);
+
+        h.req(
+            73,
+            "session/prompt",
+            json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "/cmux claim 11111111"}]}),
+        );
+        let _ = h.response(73, Duration::from_secs(3));
+        let msg = h.chunks().last().cloned().unwrap();
+        assert!(msg.contains("已经在 cc-connect 的会话列表里"), "{}", msg);
+        assert!(!h.cfg.state_dir.join("pending_claim.json").exists());
+    }
+
+    #[test]
+    fn cmux_claim_failure_in_session_new_does_not_spawn() {
+        let h = harness(true, None);
+        crate::claim::write_pending(&h.cfg, SID, SFACE).unwrap();
+        write_file(
+            &h.dir.join(format!("state_{}.json", SFACE)),
+            &json!({"surface_id": SFACE, "state": "dialog", "lifecycle": "needsInput"}).to_string(),
+        );
+        let (srv2, buf2) = new_srv(&h.cfg);
+        feed_req(&srv2, 1, "session/new", json!({"cwd": "/tmp"}));
+        let r = wait_resp(&buf2, 1, Duration::from_secs(5));
+        assert_eq!(r["result"]["sessionId"], UNBOUND_SID);
+        let log = std::fs::read_to_string(h.dir.join("log")).unwrap_or_default();
+        assert!(!log.contains("new-workspace"), "must not spawn: {}", log);
+        assert!(!h.cfg.state_dir.join("pending_claim.json").exists());
+
+        feed_req(
+            &srv2,
+            2,
+            "session/prompt",
+            json!({"sessionId": UNBOUND_SID, "prompt": [{"type": "text", "text": "hi"}]}),
+        );
+        let _ = wait_resp(&buf2, 2, Duration::from_secs(3));
+        let msg = buf_texts(&buf2).last().cloned().unwrap();
+        assert!(msg.contains("没有新开会话"), "{}", msg);
+    }
+
+    #[test]
+    fn progress_notification_projects_input_and_hides_output() {
+        let h = harness(false, None);
+        h.srv.emit_progress(
+            SID,
+            &control::ProgressEvent::ToolCall {
+                id: "t1".into(),
+                name: "Write".into(),
+                input: json!({"file_path": "/tmp/x", "content": "SECRET-CONTENT"}),
+            },
+        );
+        h.srv.emit_progress(
+            SID,
+            &control::ProgressEvent::ToolFailed {
+                id: "t1".into(),
+                name: "Write".into(),
+            },
+        );
+        let msgs = h.msgs();
+        let tc = msgs
+            .iter()
+            .find(|m| m.pointer("/params/update/sessionUpdate") == Some(&json!("tool_call")))
+            .expect("tool_call");
+        assert_eq!(tc["params"]["update"]["title"], "Write");
+        assert_eq!(tc["params"]["update"]["kind"], "edit");
+        assert_eq!(tc["params"]["update"]["rawInput"]["file_path"], "/tmp/x");
+        assert!(tc["params"]["update"]["rawInput"].get("content").is_none());
+        let upd = msgs
+            .iter()
+            .find(|m| m.pointer("/params/update/sessionUpdate") == Some(&json!("tool_call_update")))
+            .expect("tool_call_update");
+        assert_eq!(upd["params"]["update"]["status"], "failed");
+        let raw = String::from_utf8_lossy(&h.buf.lock().unwrap()).into_owned();
+        assert!(!raw.contains("SECRET-CONTENT"), "{}", raw);
+
+        // Bash command is bounded, not unbounded.
+        let b = progress_input(
+            "Bash",
+            &json!({"command": "x".repeat(900), "description": "d"}),
+        );
+        assert_eq!(b["command"].as_str().unwrap().chars().count(), 600);
+        assert_eq!(b["description"], "d");
     }
 }

@@ -6,10 +6,12 @@
 //! (single-binary replacement for `scripts/enable_production.py`).
 
 mod acp;
+mod claim;
 mod config;
 mod control;
 mod discovery;
 mod events;
+mod location_cache;
 mod messages;
 mod provision;
 mod state;

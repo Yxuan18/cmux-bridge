@@ -43,6 +43,19 @@ pub struct Config {
     pub self_path: Option<PathBuf>,
     /// Native cmux Unix socket. None disables the native transport (tests / fallback).
     pub cmux_socket: Option<PathBuf>,
+    /// Stream tool progress from the transcript to ACP session/update while a
+    /// turn runs ("tools" or "off"; default off, opt in with
+    /// CMUX_BRIDGE_ENABLE_PROGRESS=1 or `progress = "tools"`). Only tool name
+    /// + projected non-sensitive input is sent; tool output is never forwarded.
+    pub progress: String,
+    /// How long a cached live-session location may be reused after `cmux
+    /// sessions list` (seconds; 0 disables the cache). Revalidated against
+    /// process start time + input_state before use.
+    pub location_ttl: f64,
+    /// How long a pending `/cmux claim` stays valid for the next session/new.
+    pub claim_ttl: f64,
+    /// cc-connect's session store directory (read-only, for ownership checks).
+    pub cc_sessions_dir: PathBuf,
 }
 
 impl Config {
@@ -67,6 +80,10 @@ impl Config {
             config_file: config_file_path(),
             self_path: env::current_exe().ok(),
             cmux_socket: cmux_socket_path(),
+            progress: env_progress(),
+            location_ttl: env_f64("CMUX_BRIDGE_LOCATION_TTL", 120.0),
+            claim_ttl: env_f64("CMUX_BRIDGE_CLAIM_TTL", 300.0),
+            cc_sessions_dir: cc_sessions_dir_from_env(),
         }
     }
 }
@@ -180,6 +197,24 @@ fn env_nonempty(name: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn env_progress() -> String {
+    // Bridge-side capability: default off (CAPABILITIES.md invariant).
+    let raw = env::var("CMUX_BRIDGE_ENABLE_PROGRESS").unwrap_or_default();
+    let t = raw.trim().to_lowercase();
+    if matches!(t.as_str(), "1" | "true" | "yes" | "on" | "tools") {
+        "tools".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+fn cc_sessions_dir_from_env() -> PathBuf {
+    if let Some(v) = env_nonempty("CMUX_BRIDGE_CC_SESSIONS_DIR") {
+        return PathBuf::from(v);
+    }
+    home_dir().join(".cc-connect").join("sessions")
 }
 
 fn env_reply_tag() -> String {
@@ -520,6 +555,24 @@ fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), 
                 }
                 cfg.reply_tag = t;
             }
+            "progress" => {
+                let FileVal::Str(s) = val else {
+                    return Err("progress 必须是字符串".to_string());
+                };
+                let t = s.trim().to_lowercase();
+                if !matches!(t.as_str(), "tools" | "off") {
+                    return Err("progress 必须是 tools/off".to_string());
+                }
+                cfg.progress = t;
+            }
+            "location_ttl" => {
+                let f = num_value(key, &val)?;
+                if f < 0.0 {
+                    return Err("location_ttl 不能为负".to_string());
+                }
+                cfg.location_ttl = f;
+            }
+            "claim_ttl" => cfg.claim_ttl = num_positive(key, &val)?,
             other => return Err(format!("未知配置项: {}", other)),
         }
     }
@@ -569,6 +622,10 @@ mod tests {
             config_file: None,
             self_path: None,
             cmux_socket: None,
+            progress: "off".to_string(),
+            location_ttl: 120.0,
+            claim_ttl: 300.0,
+            cc_sessions_dir: PathBuf::from("/tmp/cc-connect-sessions"),
         }
     }
 
@@ -619,6 +676,26 @@ mod tests {
         assert!(r.error.is_some());
         assert_eq!(store.current().reply_tag, "always");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_cache_and_claim_ttl_parse_and_reject_bad_values() {
+        let mut cfg = base();
+        let pairs =
+            parse_flat_toml("progress = \"tools\"\nlocation_ttl = 15\nclaim_ttl = 45.5\n").unwrap();
+        apply_file_pairs(&mut cfg, &pairs).unwrap();
+        assert_eq!(cfg.progress, "tools");
+        assert_eq!(cfg.location_ttl, 15.0);
+        assert_eq!(cfg.claim_ttl, 45.5);
+
+        let bad = parse_flat_toml("progress = \"verbose\"\n").unwrap();
+        assert!(apply_file_pairs(&mut cfg, &bad).is_err());
+        let bad = parse_flat_toml("location_ttl = -1\n").unwrap();
+        assert!(apply_file_pairs(&mut cfg, &bad).is_err());
+        let bad = parse_flat_toml("claim_ttl = 0\n").unwrap();
+        assert!(apply_file_pairs(&mut cfg, &bad).is_err());
+        assert_eq!(cfg.progress, "tools");
+        assert_eq!(cfg.location_ttl, 15.0);
     }
 
     #[test]

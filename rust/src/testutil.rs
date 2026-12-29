@@ -38,5 +38,9 @@ pub fn cfg_for(dir: &Path) -> Config {
         config_file: None,
         self_path: None,
         cmux_socket: None,
+        progress: "tools".to_string(),
+        location_ttl: 120.0,
+        claim_ttl: 300.0,
+        cc_sessions_dir: dir.join("cc-sessions"),
     }
 }

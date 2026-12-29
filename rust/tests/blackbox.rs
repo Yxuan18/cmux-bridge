@@ -251,11 +251,12 @@ fn acp_initialize_list_resume_prompt_read() {
         .lines()
         .filter(|l| l.split_whitespace().next() == Some("sessions"))
         .count();
-    // 1 for session/list, 1 for session/resume; neither the prompt nor /read
-    // may call sessions list again (they reuse the cached hint).
+    // Only session/list calls `cmux sessions list`; session/resume reuses the
+    // revalidated location cache written by session/list, and prompt/read reuse
+    // the in-process resume hint.
     assert_eq!(
-        sessions_calls, 2,
-        "prompt/read must reuse the resume hint: {}",
+        sessions_calls, 1,
+        "resume/prompt/read must not list sessions again: {}",
         log
     );
 }

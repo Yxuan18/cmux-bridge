@@ -80,12 +80,35 @@ impl LiveSession {
     }
 
     pub fn title(&self) -> String {
-        self.with_recent(format!("{} · {}", self.name, state_label(&self.state)), 40)
+        // cc-connect list cards truncate titles at 40 runes. Keep the state
+        // badge inside that budget even when the session name is long, then
+        // use whatever remains for the recent-task hint.
+        let suffix = format!(" · {}", state_label(&self.state));
+        let suffix_len = suffix.chars().count();
+        let base = if suffix_len >= 40 {
+            truncate_with_ellipsis(&format!("{}{}", self.name, suffix), 40)
+        } else {
+            let name = truncate_with_ellipsis(&self.name, 40 - suffix_len);
+            format!("{}{}", name, suffix)
+        };
+        self.with_recent(base, 40)
     }
 
     pub fn label(&self) -> String {
-        self.with_recent(self.name.clone(), 32)
+        self.with_recent(truncate_with_ellipsis(&self.name, 32), 32)
     }
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 /// Result of looking up one session by id.
@@ -1118,5 +1141,30 @@ exit 0
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::os::unix::net::UnixStream::connect(&sock);
         let _ = h.join();
+    }
+
+    #[test]
+    fn title_keeps_state_within_40_runes_for_long_names() {
+        let long = "a".repeat(60);
+        let s = LiveSession {
+            session_id: SID.to_string(),
+            surface_id: SFACE.to_string(),
+            workspace_id: "W".to_string(),
+            cwd: "/x".to_string(),
+            name: long,
+            state: "正在运行".to_string(),
+            pid: 1,
+            updated_at: 0.0,
+            updated_at_iso: String::new(),
+            transcript_path: String::new(),
+            hook_lifecycle: "running".to_string(),
+        };
+        let t = s.title();
+        assert!(t.chars().count() <= 40, "{:?} len {}", t, t.chars().count());
+        assert!(t.ends_with("⏳ 正在运行"), "{:?}", t);
+        assert!(t.contains('…'), "{:?}", t);
+        let l = s.label();
+        assert!(l.chars().count() <= 32, "{:?} len {}", l, l.chars().count());
+        assert!(l.ends_with('…'), "{:?}", l);
     }
 }

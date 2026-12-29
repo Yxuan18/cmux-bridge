@@ -67,6 +67,7 @@ pub fn onboarding(sessions: Option<&[(String, String)]>, error: &str) -> String 
     }
     lines.push(String::new());
     lines.push("发 /switch 1 选中第 1 个，然后直接发消息就行；也可以发 /list 后点一下要接管的会话。/read 看最近回复。".to_string());
+    lines.push("如果 /switch 找不到某个会话（cc-connect 1.5.8+ 只显示它跟踪过的），发 /cmux list 看全部，再用 /cmux claim <短号> 接管。".to_string());
     lines.join("\n")
 }
 
@@ -177,6 +178,139 @@ pub fn internal(detail: &str) -> String {
 pub fn dialog_during_turn(name: &str) -> String {
     format!(
         "{}弹出了确认框，正在等你在 Mac 上点。点完再发消息就行，这一轮先不算完成。",
+        q(name)
+    )
+}
+
+// ---- /cmux (list / claim untracked sessions for cc-connect 1.5.8+) ---------
+
+pub fn cmux_usage() -> String {
+    "用法：/cmux list 看全部会话；/cmux claim <短号> 选定要接管的会话；/cmux cancel 取消待接管的选择。".to_string()
+}
+
+pub fn cmux_list_empty() -> String {
+    "cmux 里现在没有正在运行的 Claude Code 会话。".to_string()
+}
+
+pub fn cmux_list_header(n: usize) -> String {
+    format!("cmux 里现在有 {} 个 Claude Code 会话：", n)
+}
+
+pub fn cmux_list_line(i: usize, name: &str, state: &str, code: &str, tag: &str) -> String {
+    format!(
+        "{}. {} — {} · {} · {}",
+        i,
+        name,
+        state_label(state),
+        code,
+        tag
+    )
+}
+
+pub fn cmux_list_hint() -> String {
+    "发 /cmux claim <短号> 选择要接管的会话，例如 /cmux claim 3f2a1b9c；已跟踪的直接用 /list 或 /switch。".to_string()
+}
+
+pub fn cmux_claim_usage() -> String {
+    "要接管哪个会话？先发 /cmux list 看短号，再发 /cmux claim <短号>。".to_string()
+}
+
+pub fn cmux_claim_bad_selector() -> String {
+    "短号要至少 6 位十六进制字符；先发 /cmux list 看短号。".to_string()
+}
+
+pub fn cmux_claim_not_found() -> String {
+    "没有找到这个短号对应的会话，可能已经退出了。发 /cmux list 重新看。".to_string()
+}
+
+pub fn cmux_claim_ambiguous() -> String {
+    "这个短号对应不止一个会话，请多写几位；发 /cmux list 看完整短号。".to_string()
+}
+
+pub fn cmux_claim_not_idle(name: &str, state: &str) -> String {
+    format!(
+        "{}现在不是「💤 等待输入」（{}），等它空闲后再接管。",
+        q(name),
+        state_label(state)
+    )
+}
+
+pub fn cmux_claim_tracked(name: &str) -> String {
+    format!(
+        "{}已经在 cc-connect 的会话列表里了，直接用 /list 或 /switch 选它，不用接管。",
+        q(name)
+    )
+}
+
+pub fn cmux_claim_store_unreadable() -> String {
+    "读不到 cc-connect 的会话记录，暂时无法确认归属，没接管；确认权限后再试 /cmux claim。"
+        .to_string()
+}
+
+pub fn cmux_list_store_warn() -> String {
+    "（读不到 cc-connect 的会话记录，暂时分不清已跟踪/可接管；接管前会再确认归属。）".to_string()
+}
+
+pub fn cmux_claim_save_failed() -> String {
+    "没保存待接管的选择，没接管。再试一次 /cmux claim。".to_string()
+}
+
+pub fn cmux_claim_cancel_failed() -> String {
+    "没能取消待接管的选择，再试一次 /cmux cancel。".to_string()
+}
+
+pub fn cmux_claim_ready(name: &str, code: &str, ttl: f64) -> String {
+    format!(
+        "已选定{}（{}）。现在发 /new 开始新对话，然后发第一条消息，就会接管它（{}内有效）。",
+        q(name),
+        code,
+        fmt_duration(ttl)
+    )
+}
+
+pub fn cmux_cancel_done(had: bool) -> String {
+    if had {
+        "已取消待接管的会话选择。".to_string()
+    } else {
+        "现在没有待接管的会话选择。".to_string()
+    }
+}
+
+// Failure messages kept by session/new when a pending claim could not be used.
+pub fn cmux_claim_bad_record() -> String {
+    "待接管的记录无效或已损坏，请重新 /cmux claim。".to_string()
+}
+
+pub fn cmux_claim_store_failed_no_new() -> String {
+    "读不到 cc-connect 的会话记录，暂时无法确认归属，没接管，也没有新开会话。确认权限后再试。"
+        .to_string()
+}
+
+pub fn cmux_claim_lookup_failed(detail: &str) -> String {
+    format!(
+        "暂时读不到 cmux 的会话状态，没接管，也没有新开会话（{}）。稍后再发 /cmux list 看看。",
+        detail
+    )
+}
+
+pub fn cmux_claim_gone_no_new(name: &str) -> String {
+    format!(
+        "要接管的{}已经不在了，没有新开会话。发 /cmux list 重新选。",
+        q(name)
+    )
+}
+
+pub fn cmux_claim_not_idle_no_new(name: &str, state: &str) -> String {
+    format!(
+        "要接管的{}现在不是「💤 等待输入」（{}），没接管，也没有新开会话。等它空闲后再发 /cmux claim。",
+        q(name),
+        state_label(state)
+    )
+}
+
+pub fn cmux_claim_tracked_no_new(name: &str) -> String {
+    format!(
+        "{}已经被 cc-connect 接管了，去 /list 选它；这次没有新开会话。",
         q(name)
     )
 }
@@ -352,6 +486,29 @@ mod tests {
             list_unavailable("x"),
             new_session_failed(),
             reply_tag("chat", "等待输入"),
+            cmux_usage(),
+            cmux_list_empty(),
+            cmux_list_header(2),
+            cmux_list_line(1, "chat", "等待输入", "3f2a1b9c", "可接管"),
+            cmux_list_hint(),
+            cmux_claim_usage(),
+            cmux_claim_bad_selector(),
+            cmux_claim_not_found(),
+            cmux_claim_ambiguous(),
+            cmux_claim_not_idle("chat", "正在运行"),
+            cmux_claim_tracked("chat"),
+            cmux_claim_store_unreadable(),
+            cmux_list_store_warn(),
+            cmux_claim_save_failed(),
+            cmux_claim_cancel_failed(),
+            cmux_claim_lookup_failed("x"),
+            cmux_claim_ready("chat", "3f2a1b9c", 300.0),
+            cmux_cancel_done(true),
+            cmux_claim_bad_record(),
+            cmux_claim_store_failed_no_new(),
+            cmux_claim_gone_no_new("chat"),
+            cmux_claim_not_idle_no_new("chat", "正在运行"),
+            cmux_claim_tracked_no_new("chat"),
         ];
         for b in blobs {
             let lower = b.to_lowercase();

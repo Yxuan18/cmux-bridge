@@ -131,6 +131,71 @@ class OptionalCapabilityTests(unittest.TestCase):
         self.assertIn("reload", commands)
         self.assertEqual(commands["reload"]["prompt"], "/reload {{args}}")
 
+    def test_config_registers_cmux_command_for_rust_only(self):
+        _, _, data = self._build()
+        commands = {c["name"]: c for c in data.get("commands", [])}
+        self.assertIn("cmux", commands)
+        self.assertEqual(commands["cmux"]["prompt"], "/cmux {{args}}")
+
+        # Python fallback has no /cmux handler.
+        text, _ = ep.build_config(
+            self.cfg,
+            self.sessions,
+            "sec",
+            self.work,
+            "python",
+            spawn_cwd=self.work,
+            enabled_capabilities=[],
+        )
+        data_py = tomllib.loads(text)
+        names = {c["name"] for c in data_py.get("commands", [])}
+        self.assertNotIn("cmux", names)
+        self.assertIn("read", names)
+
+    def test_new_cc_connect_158_builtins_disabled_by_default(self):
+        _, _, data = self._build()
+        disabled = set(data["projects"][0]["disabled_commands"])
+        for cid in ("goal", "retry", "start", "bg", "fg"):
+            self.assertIn(cid, disabled)
+        self.assertNotIn("background", disabled)
+        self.assertNotIn("foreground", disabled)
+
+    def test_user_ids_skip_cc_connect_158_auxiliary_files(self):
+        (self.sessions / "sec_abc.json").write_text(
+            json.dumps(
+                {
+                    "user_meta": {
+                        "feishu:ou_test": {"user_name": "ou_test", "chat_name": "oc_test"}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.sessions / "sec_abc-task-status.json").write_text(
+            json.dumps([{"session_key": "feishu:ou_test", "phase": "completed"}]),
+            encoding="utf-8",
+        )
+        (self.sessions / "sec_abc-replay-claims.json").write_text(
+            json.dumps({"k": {"scope": "s", "actor": "a"}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(ep._user_ids_from_store(self.sessions, "sec"), ("ou_test", "oc_test"))
+
+    def test_check_wired_warns_on_old_baseline_and_missing_cmux(self):
+        text, _, _ = self._build()
+        self.cfg.write_text(text, encoding="utf-8")
+        self.assertNotIn("⚠️", ep.check_wired(self.cfg, "sec"))
+
+        old = text
+        for cid in ("goal", "retry", "start", "bg", "fg"):
+            old = old.replace(f'"{cid}"', '"__old__"')
+        old = old.replace('name = "cmux"', 'name = "other"')
+        self.cfg.write_text(old, encoding="utf-8")
+        msg = ep.check_wired(self.cfg, "sec")
+        self.assertIn("goal", msg)
+        self.assertIn("fg", msg)
+        self.assertIn("缺少自定义命令注册：cmux", msg)
+
     def test_check_wired_reports_optional_capabilities(self):
         text, _, _ = self._build(["whoami"])
         self.cfg.write_text(text, encoding="utf-8")

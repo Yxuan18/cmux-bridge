@@ -168,11 +168,28 @@ Preflight 会真实拉起二进制做 `initialize` + `session/list`（只读）�
 
 ### 7.2 验证结果
 
-- Rust：`cargo test --manifest-path rust/Cargo.toml`（150 个单测 + 3 个 `rust/tests/blackbox.rs` 集成测试）全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 通过。
-- Python：`.venv/bin/python -m unittest discover -s tests` 109 个测试全部通过（含 `tests/test_rust_acp.py` 差分测试；测试环境设 `CMUX_BRIDGE_CMUX_SOCKET=""`，禁用原生 socket，避免触达真实 cmux）。
+- Rust：`cargo test --manifest-path rust/Cargo.toml`（168 个单测 + 3 个 `rust/tests/blackbox.rs` 集成测试）全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 通过。
+- Python：`.venv/bin/python -m unittest discover -s tests` 113 个测试全部通过（含 `tests/test_rust_acp.py` 差分测试；测试环境设 `CMUX_BRIDGE_CMUX_SOCKET=""`，禁用原生 socket，避免触达真实 cmux）。
 - 静态检查：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 已纳入 CI。
 - 生产 socket 只做过只读探测；未向生产会话发送测试消息，未改全局配置/后台服务/cc-connect/cmux 二进制。
 
 ### 7.3 P1-5 持久事件流评估（结论：暂不做）
 
 Spike 测得原生 `events.stream` 首帧 ack 中位 ~0.99 ms（CLI 15.3–16.7 ms），连接+关闭 <0.05 ms。每回合在 paste 前订阅原生流已保留「不丢事件」语义；跨回合常驻 hub 只再省每回合 <1 ms 的连接/ack，却引入跨请求生命周期、断线重连、订阅者广播、generation/陈旧事件过滤等复杂度，收益/风险不划算。若未来实测回合启动延迟仍受这 ~1 ms 影响，再重评。
+
+### 7.4 2026-12-28 增补：cc-connect v1.5.8-beta.1 兼容（P0–P2）
+
+对照 cc-connect tag `v1.5.8-beta.1`（commit `1d319c82`）：`/list` `/switch` `/delete` 受 `core/session_ownership.go::OwnedAgentSessionIDs` + `core/engine.go::applySessionFilter` 过滤，只显示在 cc-connect 自己的 session store 里唯一归属当前用户的 agent session ID；`filter_external_sessions` 不能绕过。未修改 cc-connect、其 session store 或全局配置。
+
+- **P0 会话归属兼容（`rust/src/claim.rs`、`rust/src/acp.rs`）**：新增 cc-connect 自定义命令 `/cmux`（provisioning 在 Rust 运行时自动注册）：
+  - `/cmux list` 枚举全部活着的 cmux Claude 会话，显示短号、状态与归属标签（当前 / 已跟踪 / 可接管 / 归属未知）。归属判定只读扫描 `~/.cc-connect/sessions/*.json` 的 `sessions` 里 `agent_session_id` 与 `past_agent_session_ids`（跳过快照旁的 `*-task-status.json`、`*-replay-claims.json`），只提取 ID，不读消息/用户元数据；任一 session store 损坏或出现未知格式就 fail-closed，不猜归属。
+  - `/cmux claim <短号>` 只接受唯一匹配、至少 6 位十六进制、当前状态为「等待输入」且未被 cc-connect 跟踪的会话，把 `session_id + surface_id` 以一次性记录（0600，`claim_ttl` 默认 300 秒）写入状态目录；`/cmux cancel` 清除。
+  - `session/new` 在任何新开会话逻辑之前消费 pending claim：再次确认 store 可读且目标未被跟踪，重新 `lookup` 目标存活、surface 未变、`input_state.state=empty` / `lifecycle=idle`、`live.state=等待输入`，然后直接返回该已有 cmux session UUID。cc-connect 的 `session/new` 路径会把它记为当前新对话的 `agent_session_id` 并落盘（`engine.go` 的 `setAgentSessionID`/`sessions.Save`），所以这是 cc-connect 自己记录的**真实归属**，不是别名/假壳，也不改 store。任何校验失败都返回 `UNBOUND_SID`，**不**新开 workspace、不发消息，并用 `spawn_error` 在用户下一条消息里说明。
+  - 单用户/单聊天假设：pending claim 是全局一次性记录，不能绑定发起者（ACP `session/new` 不带用户身份）；`allow_from`/`allow_chat` 已限制为一个用户 + 一个 DM chat，且 TTL 短、一次消费、可 `/cmux cancel`。多用户部署前需要上游提供认领入口。
+- **P0 内建基线漂移（`rust/src/provision.rs`、`scripts/enable_production.py`）**：`ALL_BUILTINS` 对齐 48 个 canonical ID（新增 `goal` `retry` `start` `bg` `fg`；`disabled_commands` 解析按 canonical ID，不能用 `background`/`foreground` 代替）。Rust 生成配置在 `[[commands]]` 注册 `cmux`（Python 回退不注册，因为它没有 `/cmux` 处理）；`check` / `install --check` 对旧配置缺失已知新内建 ID 或缺失 `cmux` 注册输出警告（静态 48 ID 对照，不动态探测 cc-connect 未来版本）。
+- **P0 provisioning 读到 1.5.8 辅助文件崩溃**：cc-connect 1.5.8 会在 session store 旁写 `sec_*-task-status.json`（JSON 数组）与 `*-replay-claims.json`（无 `user_meta` 的 map）。旧 `user_ids_from_store` 按 `sec_*.json` 全量读取，遇到数组会报错导致 `install` / `--apply` 无法运行；Rust 与 Python 现在都跳过这两个固定后缀文件（claim store 扫描同样跳过），并各加单测。
+- **P1 工具进度（`rust/src/transcript.rs`、`rust/src/control.rs`、`rust/src/acp.rs`、`rust/src/config.rs`）**：`progress = "tools"`（或 `CMUX_BRIDGE_ENABLE_PROGRESS=1`）开启；默认 `off`，遵守 `CAPABILITIES.md` 默认关闭不变量。仅在 prompt 已确认后、最终回复前，从本回合新增 transcript 条目提取 `tool_use` 与 `is_error` 的 `tool_result`，按工具 id 去重，单轮最多 200 条，映射为 ACP `tool_call` / `tool_call_update(status=failed)`；工具输入只发白名单裁剪字段（Bash 命令 ≤600 字等），绝不发 Write/Edit 内容、工具输出或最终文本。`check_entries` 不改变原有 ack/Stop/重复检测/最终回复路径。
+- **P1 `session/resume` 位置缓存（`rust/src/location_cache.rs`、`rust/src/acp.rs`）**：`session/list` 将已解析会话写入 `locations.json`（0600，最多 128 条、保留 1 小时）；`session/resume` 在 `location_ttl`（默认 120 秒，0 关闭）内使用前复核：UUID 合法、pid 存活且是 claude、macOS `proc_pidinfo(PROC_PIDTBSDINFO)` 内核启动时间（sec+usec）匹配（防 PID 复用）、目标 surface 的 `input_state` 可用且 `surface_id` 精确匹配、缓存 `hook_lifecycle` 与当前 `input_state.lifecycle` 不矛盾；任一不符回退完整 `discovery::find_live` 并刷新缓存。使用缓存后 `session/list` + `session/resume` 只调 1 次 `cmux sessions list`（黑盒断言）。
+- **P2 标题截断（`rust/src/discovery.rs`）**：`LiveSession::title()` 先在 40 字符内预留 ` · <状态徽章>` 再裁剪名称加省略号，保证 cc-connect 1.5.8 卡片 40 字符截断后状态徽章仍可见；`label()` 同样把名称裁到 32 字符以内。
+- **测试**：新增/扩展 claim（store 扫描、辅助文件忽略、前缀选择、pending 一次性/过期/损坏）、ACP（`/cmux list`、`/cmux claim` + 新进程 `session/new` 接管、拒绝已跟踪、接管失败不 spawn、进度投影与输出隐藏）、control（进度事件、敏感输出不外泄）、location cache（防 PID 复用、stale 启动时间与 lifecycle 回退）、discovery 标题、config 新键、provisioning 基线/警告、Python provisioning 测试；Rust 168 单测 + 3 集成测试，Python 113 测试全部通过。
+- **已知差异**：Python 参考实现冻结，没有 `/cmux` 与 `progress`；`claim_ttl`、`location_ttl`、`progress` 为 Rust 侧配置。回退 Python 仅保持 v1.5.5 兼容（会重新受到 1.5.8 归属过滤影响）。
