@@ -37,6 +37,7 @@ impl SessionLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(&path)
             .map_err(LockError::Io)?;
@@ -91,6 +92,7 @@ fn with_dedup_lock<T>(cfg: &Config, f: impl FnOnce() -> T) -> T {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(&path)
         .ok()
@@ -125,7 +127,9 @@ fn save_recent(cfg: &Config, items: &[Value]) {
     let p = recent_path(cfg);
     // Python Path("recent.json").with_suffix(".tmp") -> recent.tmp
     let tmp = p.with_file_name("recent.tmp");
-    let Ok(s) = serde_json::to_string(items) else { return };
+    let Ok(s) = serde_json::to_string(items) else {
+        return;
+    };
     if fs::write(&tmp, s).is_ok() {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         let _ = fs::rename(&tmp, &p);
@@ -150,7 +154,9 @@ pub fn is_duplicate(cfg: &Config, h: &str) -> bool {
         if items.len() != n_raw {
             save_recent(cfg, &items);
         }
-        items.iter().any(|x| x.get("h").and_then(Value::as_str) == Some(h))
+        items
+            .iter()
+            .any(|x| x.get("h").and_then(Value::as_str) == Some(h))
     })
 }
 
@@ -165,7 +171,9 @@ pub fn remember(cfg: &Config, h: &str) {
 
 /// Append-only journal of control actions (no prompt text, only length/hash).
 pub fn journal_write(cfg: &Config, rec: Value) {
-    let Ok(dir) = ensure_state_dir(cfg) else { return };
+    let Ok(dir) = ensure_state_dir(cfg) else {
+        return;
+    };
     let mut map = Map::new();
     map.insert("ts".to_string(), json!(now_secs()));
     if let Value::Object(o) = rec {
@@ -173,9 +181,16 @@ pub fn journal_write(cfg: &Config, rec: Value) {
             map.insert(k, v);
         }
     }
-    let Ok(line) = serde_json::to_string(&Value::Object(map)) else { return };
+    let Ok(line) = serde_json::to_string(&Value::Object(map)) else {
+        return;
+    };
     let path = dir.join("journal.jsonl");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
         let _ = f.write_all(line.as_bytes());
         let _ = f.write_all(b"\n");
     }
@@ -191,7 +206,9 @@ mod tests {
         // sha256("sid-1\nhello")[:32]
         let h = prompt_hash("sid-1", "hello");
         assert_eq!(h.len(), 32);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(h
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         // same input -> same hash; different session/text -> different
         assert_eq!(h, prompt_hash("sid-1", "hello"));
         assert_ne!(h, prompt_hash("sid-2", "hello"));
@@ -245,7 +262,10 @@ mod tests {
         journal_write(&cfg, json!({"action": "submit", "session": "abc"}));
         journal_write(&cfg, json!({"action": "cancel", "session": "abc"}));
         let txt = fs::read_to_string(dir.join("state").join("journal.jsonl")).unwrap();
-        let lines: Vec<Value> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lines: Vec<Value> = txt
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["action"], "submit");
         assert!(lines[0]["ts"].is_number());

@@ -29,6 +29,7 @@ pub fn cfg_for(dir: &Path) -> Config {
         hookless_poll: 2.0,
         dedup_window: 30.0,
         read_default: 5,
+        reply_tag: "off".to_string(),
         spawn_cwd: None,
         spawn_name: "新会话".to_string(),
         spawn_command: "claude --dangerously-skip-permissions".to_string(),
@@ -36,5 +37,6 @@ pub fn cfg_for(dir: &Path) -> Config {
         spawn_poll: 0.05,
         config_file: None,
         self_path: None,
+        cmux_socket: None,
     }
 }

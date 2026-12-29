@@ -50,6 +50,7 @@ class AcpTests(unittest.TestCase):
         config.STATE_DIR = Path(tempfile.mkdtemp(prefix="cmux-bridge-test-"))
         config.CONFIG_FILE = None
         config.SELF_PATH = None
+        config.REPLY_TAG = "off"
         config._last_stamp = None
         config._last_error = None
         self.srv = acp_server.AcpServer()
@@ -354,6 +355,120 @@ class AcpTests(unittest.TestCase):
         chunks = [m for m in sent if m.get("method") == "session/update"]
         self.assertIn("已准备重载", chunks[-1]["params"]["update"]["content"]["text"])
         self.assertTrue(srv._stop)
+
+    def _fresh_server_with_lookup(self):
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        self._patch(
+            "cmux_bridge.acp_server.discovery.lookup",
+            lambda sid, hint=None, with_state=True: discovery.Lookup(
+                _live() if sid == SID else None, {}, "ok"
+            ),
+        )
+        return srv, sent
+
+    def _prompt(self, srv, sent, mid, sid, text):
+        srv.feed_line(json.dumps({
+            "jsonrpc": "2.0", "id": mid, "method": "session/prompt",
+            "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+        }))
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not any(m.get("id") == mid for m in sent):
+            time.sleep(0.01)
+        chunks = [m for m in sent if m.get("method") == "session/update"]
+        return chunks[-1]["params"]["update"]["content"]["text"]
+
+    def test_reply_tag_changed_appends_identity_once(self):
+        config.REPLY_TAG = "changed"
+        srv, sent = self._fresh_server_with_lookup()
+        self._patch("cmux_bridge.acp_server.control.submit", lambda *a, **k: control.Outcome(True, "OK", "PONG"))
+        t1 = self._prompt(srv, sent, 70, SID, "one")
+        self.assertEqual(t1, "PONG\n\n— 「chat」 · 💤 等待输入")
+        t2 = self._prompt(srv, sent, 71, SID, "two")
+        self.assertEqual(t2, "PONG")
+
+    def test_reply_tag_always_and_off(self):
+        config.REPLY_TAG = "always"
+        srv, sent = self._fresh_server_with_lookup()
+        self._patch("cmux_bridge.acp_server.control.submit", lambda *a, **k: control.Outcome(True, "OK", "PONG"))
+        self.assertIn("— 「chat」", self._prompt(srv, sent, 72, SID, "one"))
+        self.assertIn("— 「chat」", self._prompt(srv, sent, 73, SID, "two"))
+        config.REPLY_TAG = "off"
+        srv2, sent2 = self._fresh_server_with_lookup()
+        self.assertEqual(self._prompt(srv2, sent2, 74, SID, "one"), "PONG")
+
+    def test_reply_tag_always_reuses_outcome_live_without_second_lookup(self):
+        config.REPLY_TAG = "always"
+        lookups = []
+
+        def fake_lookup(sid, hint=None, with_state=True):
+            lookups.append((sid, hint, with_state))
+            return discovery.Lookup(_live(), {}, "ok")
+
+        self._patch("cmux_bridge.acp_server.discovery.lookup", fake_lookup)
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        live = _live()
+        self._patch(
+            "cmux_bridge.acp_server.control.submit",
+            lambda *a, **k: control.Outcome(True, "OK", "PONG", live=live),
+        )
+        t1 = self._prompt(srv, sent, 75, SID, "one")
+        t2 = self._prompt(srv, sent, 76, SID, "two")
+        self.assertIn("— 「chat」", t1)
+        self.assertIn("— 「chat」", t2)
+        self.assertEqual(lookups, [])
+        self.assertIs(srv._hints[SID], live)
+
+    def test_reply_tag_always_falls_back_to_lookup_when_live_missing(self):
+        config.REPLY_TAG = "always"
+        lookups = []
+
+        def fake_lookup(sid, hint=None, with_state=True):
+            lookups.append((sid, hint, with_state))
+            return discovery.Lookup(_live(), {}, "ok")
+
+        self._patch("cmux_bridge.acp_server.discovery.lookup", fake_lookup)
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        self._patch(
+            "cmux_bridge.acp_server.control.submit",
+            lambda *a, **k: control.Outcome(True, "OK", "PONG"),
+        )
+        t = self._prompt(srv, sent, 77, SID, "one")
+        self.assertIn("— 「chat」", t)
+        self.assertEqual(len(lookups), 1)
+        self.assertEqual(lookups[0][0], SID)
+
+    def test_read_passes_hint_and_refreshes_it(self):
+        hint = _live(state_str="等待输入")
+        fresh = _live(state_str="正在运行")
+        seen = []
+
+        def fake_lookup(sid, hint=None, with_state=True):
+            seen.append((sid, hint, with_state))
+            return discovery.Lookup(fresh, {}, "ok")
+
+        self._patch("cmux_bridge.acp_server.discovery.lookup", fake_lookup)
+        srv = acp_server.AcpServer()
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        srv._hints[SID] = hint
+        srv.feed_line(json.dumps({
+            "jsonrpc": "2.0", "id": 78, "method": "session/prompt",
+            "params": {"sessionId": SID, "prompt": [{"type": "text", "text": "/read"}]},
+        }))
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not any(m.get("id") == 78 for m in sent):
+            time.sleep(0.01)
+        self.assertTrue(any(m.get("id") == 78 for m in sent), sent)
+        self.assertEqual(seen, [(SID, hint, True)])
+        self.assertIs(srv._hints[SID], fresh)
+        chunks = [m for m in sent if m.get("method") == "session/update"]
+        self.assertIn("正在运行", chunks[-1]["params"]["update"]["content"]["text"])
 
     def test_auto_reload_after_prompt_is_silent(self):
         import os as _os

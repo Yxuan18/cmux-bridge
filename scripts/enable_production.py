@@ -10,6 +10,9 @@ Optional capabilities beyond the baseline command set are default-off; pass
 See CAPABILITIES.md for the adversarial review of each capability.
 
 Never prints app_secret. Refuses to run on surprises instead of guessing.
+
+This script remains as the Python reference; the same check/preflight/install
+flow is built into the single binary as `bin/cmux-bridge check|preflight|install`.
 """
 
 from __future__ import annotations
@@ -218,6 +221,12 @@ def build_config(
         'name = "read"',
         'description = "看这个会话最近的几条对话"',
         'prompt = "/read {{args}}"',
+        "",
+        "# /reload 是 cmux-bridge 的热重载命令（不发给 Claude）。",
+        "[[commands]]",
+        'name = "reload"',
+        'description = "重载桥配置或新版本（下一条消息生效）"',
+        'prompt = "/reload {{args}}"',
         "",
         "[[projects]]",
         f"name = {_toml_str(project)}",

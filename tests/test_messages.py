@@ -86,8 +86,9 @@ class OnboardingTests(unittest.TestCase):
             messages.session_ended("chat"),
             messages.internal("x"),
             messages.dialog_during_turn("chat"),
-            messages.read_header("chat", 3),
-            messages.read_empty("chat"),
+            messages.read_header("chat", 3, "等待输入"),
+            messages.read_empty("chat", "等待输入"),
+            messages.reply_tag("chat", "等待输入"),
             messages.read_no_path("chat"),
             messages.read_more_hint(),
             messages.not_text(),
@@ -138,6 +139,22 @@ class TitleAndTimeTests(unittest.TestCase):
 
     def test_state_label_unknown_state_is_plain(self):
         self.assertEqual(discovery.state_label("别的"), "别的")
+
+    def test_read_header_carries_state_and_reply_tag(self):
+        self.assertEqual(
+            messages.read_header("chat", 5, "等待输入"),
+            "📋 「chat」 · 💤 等待输入 · 最近 5 条：",
+        )
+        self.assertEqual(messages.read_header("chat", 5), "📋 「chat」最近 5 条：")
+        self.assertEqual(messages.reply_tag("chat", "等待输入"), "— 「chat」 · 💤 等待输入")
+        self.assertEqual(messages.reply_tag("chat"), "— 「chat」")
+
+    def test_durations_follow_config_values(self):
+        self.assertIn("30 秒内", messages.duplicate(30))
+        self.assertIn("15 秒内", messages.no_ack("chat", 15))
+        self.assertIn("等了 30 分钟", messages.timeout("chat", 1800))
+        self.assertIn("等了 2 分钟还没有回复", messages.timeout("chat", 120))
+        self.assertIn("1.5 分钟", messages.timeout("chat", 90))
 
 
 if __name__ == "__main__":

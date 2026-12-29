@@ -2,6 +2,8 @@
 
 日期：2026-12-27 · 范围：`cmux_bridge/` 的 8 个运行时模块（1,678 行）+ CLI（`cli.py` / `messages.py` 文案进同一 crate）→ 单个 Rust crate `rust/` → 单个二进制 `bin/cmux-bridge`。测试 harness、`scripts/enable_production.py` 仍是 Python。生产配置已于 2026-12-27 14:47 通过 `enable_production.py --apply` 切到 Rust 版并重启 cc-connect（PID 92966，ACP 子进程为 `bin/cmux-bridge`）。
 
+> **2026-12-28 增补：** 原生 cmux socket（P0-1）、原生进程查询（P0-2）、`/read` hint 复用与 reply tag 单次查找（P1-3/P1-4）、每回合原生 events.stream（P1-5 决定不做持久 hub）、Rust provisioning 子命令（P2-6）、Python 冻结（P2-7）、Rust 黑盒测试/CI（P2-8）已落地。原文 §0–§6 保留为 2026-12-27 首版记录；最新状态、证据与测试数见 §7。
+
 ## 0. 结论
 
 1. **单个 crate、单个二进制、零运行期依赖。** `bin/cmux-bridge`（753,072 字节，arm64，linker adhoc 签名），不需要 `.venv` / Python 即可被 cc-connect 拉起。依赖只有 `serde_json`（`preserve_order`）、`libc`、`sha2`；无 async runtime、无 clap。
@@ -146,3 +148,31 @@ Preflight 会真实拉起二进制做 `initialize` + `session/list`（只读）�
 1. 确认后 `enable_production.py --apply` 切生产到 Rust 版并重启 cc-connect；观察 `bridge.log` 一轮真实手机消息。
 2. P1：cmux 原生 socket 客户端 spike（协议未文档化；成功可去掉每消息 3 次 CLI spawn，预计每消息再省 ~60 ms，`/list` 省得更多）。
 3. 可选：CI 里跑 `cargo fmt --check`、`cargo clippy`（需安装组件）、`cargo test` + Python 测试。
+
+## 7. 2026-12-28 增补：P0–P2 原生优化与工程化
+
+### 7.1 新增/修改模块
+
+| 模块 | 内容 |
+|---|---|
+| `rust/src/cmux_socket.rs`（新） | 原生 cmux Unix socket 协议 v2 客户端：`system.capabilities` 探测（`version == 2` + 必需方法）、正/负缓存、`surface.input_state` / `terminal.paste` / `surface.send_key` / `events.stream`；`events.stream` 在返回前校验首帧 ack 并负缓存失败；不读取/记录 capability token |
+| `rust/src/discovery.rs` | `input_state` 优先原生 socket，协议/传输失败回退 CLI；macOS 进程名用 `KERN_PROCARGS2`（与 `ps -o comm=` 等价），失败回退 `ps` |
+| `rust/src/control.rs` | `paste` / `send_key` 优先原生，守卫类 server error 不回退；原生 paste 前重新读 `input_state` 复核草稿/对话框；`Outcome.live` 携带本次已复核的 `LiveSession`；`read_recent_with_hint` 让 `/read` 复用 hint |
+| `rust/src/events.rs` | `EventStream` 优先原生 `events.stream`（先校验 ack），失败回退 `cmux events` CLI；退出时 shutdown socket 唤醒 reader |
+| `rust/src/acp.rs` | 回复标识直接使用 `Outcome.live`（`reply_tag=always` 无二次查找）；`/read` 传 hint 并刷新；仅当 `live` 缺失才兜底 `discovery::lookup` |
+| `rust/src/provision.rs`（新） | `scripts/enable_production.py` 的 Rust 迁移：`check` / `preflight` / `install`（`--apply` 才备份后写；不打印 `app_secret`） |
+| `rust/src/main.rs` | 子命令新增 `check` / `preflight` / `install`（alias `enable`） |
+| `rust/tests/blackbox.rs`（新） | Rust 集成测试：ACP 初始化/列表/恢复/prompt/`/read`（断言 hint 复用）、CLI `version`/`list`、未知子命令退出码 |
+| `.github/workflows/ci.yml`（新） | macOS CI：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、release build、Python 全套测试 |
+| `cmux_bridge/REFERENCE_ONLY.md`（新） | Python 参考实现冻结决定与边界 |
+
+### 7.2 验证结果
+
+- Rust：`cargo test --manifest-path rust/Cargo.toml`（150 个单测 + 3 个 `rust/tests/blackbox.rs` 集成测试）全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 通过。
+- Python：`.venv/bin/python -m unittest discover -s tests` 109 个测试全部通过（含 `tests/test_rust_acp.py` 差分测试；测试环境设 `CMUX_BRIDGE_CMUX_SOCKET=""`，禁用原生 socket，避免触达真实 cmux）。
+- 静态检查：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 已纳入 CI。
+- 生产 socket 只做过只读探测；未向生产会话发送测试消息，未改全局配置/后台服务/cc-connect/cmux 二进制。
+
+### 7.3 P1-5 持久事件流评估（结论：暂不做）
+
+Spike 测得原生 `events.stream` 首帧 ack 中位 ~0.99 ms（CLI 15.3–16.7 ms），连接+关闭 <0.05 ms。每回合在 paste 前订阅原生流已保留「不丢事件」语义；跨回合常驻 hub 只再省每回合 <1 ms 的连接/ack，却引入跨请求生命周期、断线重连、订阅者广播、generation/陈旧事件过滤等复杂度，收益/风险不划算。若未来实测回合启动延迟仍受这 ~1 ms 影响，再重评。

@@ -2,6 +2,8 @@
 //!
 //! Invoked with no arguments (how cc-connect runs it) it serves ACP over stdio.
 //! `cmux-bridge list` and `cmux-bridge version` are the read-only debugging CLI.
+//! `cmux-bridge check|preflight|install` provision a cc-connect config
+//! (single-binary replacement for `scripts/enable_production.py`).
 
 mod acp;
 mod config;
@@ -9,6 +11,7 @@ mod control;
 mod discovery;
 mod events;
 mod messages;
+mod provision;
 mod state;
 mod transcript;
 mod util;
@@ -21,11 +24,20 @@ use config::Config;
 fn cli(cfg: &Config, args: &[String]) -> i32 {
     match args[0].as_str() {
         "-h" | "--help" | "help" => {
-            println!("usage: cmux-bridge list | cmux-bridge version");
-            println!("  list     show live Claude Code sessions in cmux (same data the ACP session/list returns)");
-            println!("  version  print version");
+            println!("usage: cmux-bridge [list | version | check | preflight | install]");
+            println!("  list       show live Claude Code sessions in cmux (same data the ACP session/list returns)");
+            println!("  version    print version");
+            println!("  check      report whether the cc-connect config is wired to cmux-bridge");
+            println!(
+                "  preflight  handshake initialize + session/list against the bridge (no prompt)"
+            );
+            println!("  install    preview/apply a cc-connect config (alias: enable; --help for options)");
+            println!("(no arguments: serve ACP over stdio, as cc-connect expects)");
             0
         }
+        "check" => provision::cli_check(&args[1..]),
+        "preflight" => provision::cli_preflight(&args[1..]),
+        "install" | "enable" => provision::cli_install(&args[1..]),
         "version" => {
             println!("{}", acp::VERSION);
             0

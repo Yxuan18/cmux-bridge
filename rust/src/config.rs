@@ -6,7 +6,6 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub cmux_bin: String,
@@ -25,6 +24,9 @@ pub struct Config {
     pub dedup_window: f64,
     /// How many recent transcript entries /read returns by default.
     pub read_default: usize,
+    /// When to append a one-line session identity to a successful reply:
+    /// changed (after switch/resume) | always | off.
+    pub reply_tag: String,
     /// Working directory for sessions created by ACP session/new (falls back to params.cwd).
     pub spawn_cwd: Option<String>,
     /// Workspace name passed to `cmux new-workspace --name`.
@@ -39,6 +41,8 @@ pub struct Config {
     pub config_file: Option<PathBuf>,
     /// The executable to watch for a new build (production: current_exe).
     pub self_path: Option<PathBuf>,
+    /// Native cmux Unix socket. None disables the native transport (tests / fallback).
+    pub cmux_socket: Option<PathBuf>,
 }
 
 impl Config {
@@ -52,16 +56,50 @@ impl Config {
             hookless_poll: env_f64("CMUX_BRIDGE_HOOKLESS_POLL", 2.0),
             dedup_window: env_f64("CMUX_BRIDGE_DEDUP_WINDOW", 30.0),
             read_default: env_usize("CMUX_BRIDGE_READ_DEFAULT", 5),
+            reply_tag: env_reply_tag(),
             spawn_cwd: env_nonempty("CMUX_BRIDGE_SPAWN_CWD"),
-            spawn_name: env_nonempty("CMUX_BRIDGE_SPAWN_NAME").unwrap_or_else(|| "新会话".to_string()),
+            spawn_name: env_nonempty("CMUX_BRIDGE_SPAWN_NAME")
+                .unwrap_or_else(|| "新会话".to_string()),
             spawn_command: env_nonempty("CMUX_BRIDGE_SPAWN_COMMAND")
                 .unwrap_or_else(|| "claude --dangerously-skip-permissions".to_string()),
             spawn_timeout: env_f64("CMUX_BRIDGE_SPAWN_TIMEOUT", 25.0),
             spawn_poll: env_f64("CMUX_BRIDGE_SPAWN_POLL", 0.25),
             config_file: config_file_path(),
             self_path: env::current_exe().ok(),
+            cmux_socket: cmux_socket_path(),
         }
     }
+}
+
+/// Resolve the native cmux control socket. An explicitly empty
+/// CMUX_BRIDGE_CMUX_SOCKET disables the native transport (used by tests and
+/// as an operator escape hatch); otherwise CMUX_SOCKET_PATH / CMUX_SOCKET,
+/// cmux's last-socket-path file, and the default path are tried in order.
+fn cmux_socket_path() -> Option<PathBuf> {
+    if let Ok(v) = env::var("CMUX_BRIDGE_CMUX_SOCKET") {
+        let t = v.trim();
+        return if t.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(t))
+        };
+    }
+    for name in ["CMUX_SOCKET_PATH", "CMUX_SOCKET"] {
+        if let Ok(v) = env::var(name) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(PathBuf::from(t));
+            }
+        }
+    }
+    let base = home_dir().join(".local/state/cmux");
+    if let Ok(s) = fs::read_to_string(base.join("last-socket-path")) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    Some(base.join("cmux.sock"))
 }
 
 fn find_cmux() -> String {
@@ -112,7 +150,9 @@ fn home_dir() -> PathBuf {
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
         if !pw.is_null() && !(*pw).pw_dir.is_null() {
-            let s = std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned();
+            let s = std::ffi::CStr::from_ptr((*pw).pw_dir)
+                .to_string_lossy()
+                .into_owned();
             if !s.is_empty() {
                 return PathBuf::from(s);
             }
@@ -122,23 +162,45 @@ fn home_dir() -> PathBuf {
 }
 
 fn env_f64(name: &str, default: f64) -> f64 {
-    env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(default)
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(default)
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
-    env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
+fn env_reply_tag() -> String {
+    let raw = env::var("CMUX_BRIDGE_REPLY_TAG").unwrap_or_default();
+    let t = raw.trim().to_lowercase();
+    if matches!(t.as_str(), "changed" | "always" | "off") {
+        t
+    } else {
+        "changed".to_string()
+    }
+}
 
 fn config_file_path() -> Option<PathBuf> {
     if let Ok(v) = env::var("CMUX_BRIDGE_CONFIG") {
         let t = v.trim();
         // An explicitly empty CMUX_BRIDGE_CONFIG disables the file (tests).
-        return if t.is_empty() { None } else { Some(PathBuf::from(t)) };
+        return if t.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(t))
+        };
     }
     let base = match env::var("XDG_CONFIG_HOME") {
         Ok(x) if !x.trim().is_empty() => PathBuf::from(x.trim()),
@@ -212,14 +274,23 @@ impl ConfigStore {
 
     pub fn refresh(&mut self) -> RefreshResult {
         let Some(path) = self.base.config_file.clone() else {
-            return RefreshResult { changed: false, error: None };
+            return RefreshResult {
+                changed: false,
+                error: None,
+            };
         };
         let Some(stamp) = file_stamp(&path) else {
             // Missing/removed file: keep the last valid values (and env base).
-            return RefreshResult { changed: false, error: None };
+            return RefreshResult {
+                changed: false,
+                error: None,
+            };
         };
         if self.stamp.as_ref() == Some(&stamp) {
-            return RefreshResult { changed: false, error: None };
+            return RefreshResult {
+                changed: false,
+                error: None,
+            };
         }
         self.stamp = Some(stamp);
         let parsed = fs::read_to_string(&path)
@@ -235,15 +306,24 @@ impl ConfigStore {
                 let changed = next != self.current;
                 self.current = next;
                 self.last_error = None;
-                RefreshResult { changed, error: None }
+                RefreshResult {
+                    changed,
+                    error: None,
+                }
             }
             Err(e) => {
                 let fresh = self.last_error.as_deref() != Some(e.as_str());
                 if fresh {
                     self.last_error = Some(e.clone());
-                    RefreshResult { changed: false, error: Some(e) }
+                    RefreshResult {
+                        changed: false,
+                        error: Some(e),
+                    }
                 } else {
-                    RefreshResult { changed: false, error: None }
+                    RefreshResult {
+                        changed: false,
+                        error: None,
+                    }
                 }
             }
         }
@@ -307,13 +387,20 @@ fn parse_flat_toml(text: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         if line.starts_with('[') {
-            return Err(format!("第 {} 行: 不支持分区表，只能写顶层 key = value", line_no));
+            return Err(format!(
+                "第 {} 行: 不支持分区表，只能写顶层 key = value",
+                line_no
+            ));
         }
         let Some(eq) = line.find('=') else {
             return Err(format!("第 {} 行: 缺少 '='", line_no));
         };
         let key = line[..eq].trim();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             return Err(format!("第 {} 行: 非法 key {:?}", line_no, key));
         }
         let raw_val = strip_inline_comment(line[eq + 1..].trim());
@@ -364,7 +451,9 @@ fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), 
         let val = parse_file_value(raw)?;
         match key.as_str() {
             "spawn_cwd" => {
-                let FileVal::Str(s) = val else { return Err("spawn_cwd 必须是字符串".to_string()) };
+                let FileVal::Str(s) = val else {
+                    return Err("spawn_cwd 必须是字符串".to_string());
+                };
                 let t = s.trim();
                 if t.is_empty() {
                     cfg.spawn_cwd = None;
@@ -380,7 +469,9 @@ fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), 
                 }
             }
             "spawn_name" => {
-                let FileVal::Str(s) = val else { return Err("spawn_name 必须是字符串".to_string()) };
+                let FileVal::Str(s) = val else {
+                    return Err("spawn_name 必须是字符串".to_string());
+                };
                 let t = s.trim();
                 if t.is_empty() {
                     return Err("spawn_name 不能为空".to_string());
@@ -388,7 +479,9 @@ fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), 
                 cfg.spawn_name = t.to_string();
             }
             "spawn_command" => {
-                let FileVal::Str(s) = val else { return Err("spawn_command 必须是字符串".to_string()) };
+                let FileVal::Str(s) = val else {
+                    return Err("spawn_command 必须是字符串".to_string());
+                };
                 let t = s.trim();
                 if t.is_empty() {
                     return Err("spawn_command 不能为空".to_string());
@@ -409,11 +502,23 @@ fn apply_file_pairs(cfg: &mut Config, pairs: &[(String, String)]) -> Result<(), 
                 cfg.dedup_window = f;
             }
             "read_default" => {
-                let FileVal::Int(i) = val else { return Err("read_default 必须是整数".to_string()) };
+                let FileVal::Int(i) = val else {
+                    return Err("read_default 必须是整数".to_string());
+                };
                 if !(1..=50).contains(&i) {
                     return Err("read_default 必须在 1..50 之间".to_string());
                 }
                 cfg.read_default = i as usize;
+            }
+            "reply_tag" => {
+                let FileVal::Str(s) = val else {
+                    return Err("reply_tag 必须是字符串".to_string());
+                };
+                let t = s.trim().to_lowercase();
+                if !matches!(t.as_str(), "changed" | "always" | "off") {
+                    return Err("reply_tag 必须是 changed/always/off".to_string());
+                }
+                cfg.reply_tag = t;
             }
             other => return Err(format!("未知配置项: {}", other)),
         }
@@ -455,6 +560,7 @@ mod tests {
             hookless_poll: 2.0,
             dedup_window: 30.0,
             read_default: 5,
+            reply_tag: "off".to_string(),
             spawn_cwd: None,
             spawn_name: "新会话".to_string(),
             spawn_command: "claude --dangerously-skip-permissions".to_string(),
@@ -462,6 +568,7 @@ mod tests {
             spawn_poll: 0.25,
             config_file: None,
             self_path: None,
+            cmux_socket: None,
         }
     }
 
@@ -474,17 +581,21 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         let path = dir.join("config.toml");
         let text = format!(
-            "# comment\nspawn_cwd = \"{}\" # inline\nspawn_name = \"新名字\"\nread_default = 7\nspawn_timeout = 12.5\n",
+            "# comment\nspawn_cwd = \"{}\" # inline\nspawn_name = \"新名字\"\nread_default = 7\nspawn_timeout = 12.5\nreply_tag = \"always\"\n",
             cwd.display()
         );
         fs::write(&path, text).unwrap();
         let mut b = base();
         b.config_file = Some(path.clone());
         let mut store = ConfigStore::new(b);
-        assert_eq!(store.current().spawn_cwd.as_deref(), Some(cwd.to_str().unwrap()));
+        assert_eq!(
+            store.current().spawn_cwd.as_deref(),
+            Some(cwd.to_str().unwrap())
+        );
         assert_eq!(store.current().spawn_name, "新名字");
         assert_eq!(store.current().read_default, 7);
         assert_eq!(store.current().spawn_timeout, 12.5);
+        assert_eq!(store.current().reply_tag, "always");
 
         // Invalid update is rejected; last valid values stay.
         fs::write(&path, "spawn_cwd = \"relative/path\"\n").unwrap();
@@ -501,13 +612,22 @@ mod tests {
         let r = store.refresh();
         assert!(r.error.is_some());
         assert_eq!(store.current().spawn_name, "新名字");
+
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "reply_tag = \"sometimes\"\n").unwrap();
+        let r = store.refresh();
+        assert!(r.error.is_some());
+        assert_eq!(store.current().reply_tag, "always");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn comments_inside_strings_are_kept() {
         let pairs = parse_flat_toml("spawn_name = \"a # b\" # x\n").unwrap();
-        assert_eq!(pairs, vec![("spawn_name".to_string(), "\"a # b\"".to_string())]);
-        assert_eq!(parse_flat_toml("bad = \"x\n").is_err(), false); // parsed raw; value checked later
+        assert_eq!(
+            pairs,
+            vec![("spawn_name".to_string(), "\"a # b\"".to_string())]
+        );
+        assert!(!parse_flat_toml("bad = \"x\n").is_err()); // parsed raw; value checked later
     }
 }

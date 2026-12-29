@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    env:
+      # Tests use fake cmux scripts; never let the Rust binary touch a real cmux socket.
+      CMUX_BRIDGE_CMUX_SOCKET: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Create virtualenv (tests use .venv/bin/python)
+        run: python -m venv .venv
+
+      - name: Set up Rust (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust fmt
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Rust clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test
+
+      - name: Build release binary for Python blackbox tests
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml
+          mkdir -p bin
+          cp rust/target/release/cmux-bridge bin/cmux-bridge
+          chmod 755 bin/cmux-bridge
+
+      - name: Python tests (oracle + differential)
+        run: .venv/bin/python -m unittest discover -s tests

@@ -173,8 +173,10 @@ class Env:
         env["FAKE_CMUX_DIR"] = str(self.dir)
         env["FAKE_EVENTS_SLEEP"] = "30"
         env["CMUX_BRIDGE_CMUX_BIN"] = str(self.script)
+        env["CMUX_BRIDGE_CMUX_SOCKET"] = ""
         env["CMUX_BRIDGE_STATE_DIR"] = str(self.dir / "state")
         env["CMUX_BRIDGE_CONFIG"] = ""
+        env["CMUX_BRIDGE_REPLY_TAG"] = "off"
         env["PYTHONPATH"] = str(ROOT)
         if append_line:
             env["FAKE_APPEND_PATH"] = str(self.transcript)
@@ -285,7 +287,9 @@ class RustBlackBox(unittest.TestCase):
         self.env.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _start(self, append_line=None):
+    def _start(self, append_line=None, extra_env=None):
+        if extra_env:
+            self.env.extra_env.update(extra_env)
         self.env.start(append_line)
         return self.env
 
@@ -371,7 +375,7 @@ class RustBlackBox(unittest.TestCase):
         # /read intercepts: reads transcript, does not paste
         r, msgs = e.request(1, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "/read 2"}]})
         txt = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"][0]
-        self.assertTrue(txt.startswith("📋 「chat」最近 2 条："), txt)
+        self.assertTrue(txt.startswith("📋 「chat」 · 💤 等待输入 · 最近 2 条："), txt)
         self.assertIn("Claude：PREV", txt)
         self.assertNotIn("paste", e.cmds())
 
@@ -398,6 +402,16 @@ class RustBlackBox(unittest.TestCase):
         self.assertTrue(chunks[0].startswith("⚠️"), chunks)
         self.assertIn("跳过", chunks[0])
         self.assertEqual(len([c for c in e.calls() if c["argv"][0] == "paste"]), 1)
+
+    def test_reply_tag_changed_appends_identity_once(self):
+        self.env.add_session()
+        e = self._start(append_line=_assistant("PONG"), extra_env={"CMUX_BRIDGE_REPLY_TAG": "changed"})
+        r, msgs = e.request(1, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "one"}]})
+        chunks = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"]
+        self.assertEqual(chunks[-1], "PONG\n\n— 「chat」 · 💤 等待输入")
+        r, msgs = e.request(2, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "two"}]})
+        chunks = [m["params"]["update"]["content"]["text"] for m in msgs if m.get("method") == "session/update"]
+        self.assertEqual(chunks[-1], "PONG")
 
     def test_draft_and_dialog_refused_without_paste(self):
         self.env.add_session(state="draft", lifecycle="idle")
@@ -463,6 +477,7 @@ class RustBlackBox(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "0.1.0")
         self.env.add_session()
         env = dict(os.environ, CMUX_BRIDGE_CMUX_BIN=str(self.env.script),
+                   CMUX_BRIDGE_CMUX_SOCKET="",
                    CMUX_BRIDGE_STATE_DIR=str(self.env.dir / "state"), FAKE_CMUX_DIR=str(self.env.dir))
         out = subprocess.run([str(RUST_BIN), "list"], capture_output=True, text=True, timeout=10, env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -522,12 +537,16 @@ class DifferentialParity(unittest.TestCase):
 
             req(1, "initialize", {"protocolVersion": 1})
             req(2, "session/list", {"cwd": "/Users/xuan/SEC"})
+            # P1-3 (Python reference only so far): /read reuses the cached
+            # resume hint and skips `sessions list`. Keep /read before the
+            # resume so this differential run compares the no-hint path until
+            # the Rust port picks up P1-3.
+            req(8, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "/read 3"}]})
             req(3, "session/resume", {"sessionId": SID, "cwd": ""})
             req(4, "session/resume", {"sessionId": "99999999-2222-3333-4444-555555555555"})
             req(5, "session/resume", {"sessionId": "bad"})
             req(6, "session/new", {"cwd": "/tmp"})
             req(7, "session/prompt", {"sessionId": "cmux-unbound", "prompt": [{"type": "text", "text": "hi"}]})
-            req(8, "session/prompt", {"sessionId": SID, "prompt": [{"type": "text", "text": "/read 3"}]})
             req(9, "session/prompt", {"sessionId": SID, "prompt": [{"type": "image", "data": "x"}]})
             # unknown screen state -> STATE_UNKNOWN
             set_state("unknown", "unknown")

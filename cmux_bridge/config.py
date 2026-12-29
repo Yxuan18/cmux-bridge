@@ -56,6 +56,12 @@ HOOKLESS_POLL = float(os.environ.get("CMUX_BRIDGE_HOOKLESS_POLL", "2"))
 DEDUP_WINDOW = float(os.environ.get("CMUX_BRIDGE_DEDUP_WINDOW", "30"))
 # How many recent transcript entries /read returns by default.
 READ_DEFAULT = int(os.environ.get("CMUX_BRIDGE_READ_DEFAULT", "5"))
+# When to append a one-line session identity to a successful reply:
+# changed (after switch/resume) | always | off.
+REPLY_TAG_DEFAULT = "changed"
+_VALID_REPLY_TAG = ("changed", "always", "off")
+_reply_tag_env = os.environ.get("CMUX_BRIDGE_REPLY_TAG", "").strip().lower()
+REPLY_TAG = _reply_tag_env if _reply_tag_env in _VALID_REPLY_TAG else REPLY_TAG_DEFAULT
 # Working directory for sessions created by ACP session/new (falls back to params.cwd).
 SPAWN_CWD = os.environ.get("CMUX_BRIDGE_SPAWN_CWD", "").strip() or None
 # Workspace name passed to `cmux new-workspace --name`.
@@ -86,8 +92,9 @@ _NUM_KEYS = {
     "dedup_window": "DEDUP_WINDOW",
 }
 _INT_KEYS = {"read_default": "READ_DEFAULT"}
-_ALLOWED_KEYS = {"spawn_cwd", *_STR_KEYS, *_NUM_KEYS, *_INT_KEYS}
-_ATTRS = {"SPAWN_CWD", *_STR_KEYS.values(), *_NUM_KEYS.values(), *_INT_KEYS.values()}
+_ENUM_KEYS = {"reply_tag": "REPLY_TAG"}
+_ALLOWED_KEYS = {"spawn_cwd", *_STR_KEYS, *_NUM_KEYS, *_INT_KEYS, *_ENUM_KEYS}
+_ATTRS = {"SPAWN_CWD", *_STR_KEYS.values(), *_NUM_KEYS.values(), *_INT_KEYS.values(), *_ENUM_KEYS.values()}
 _BASE = {name: globals()[name] for name in _ATTRS}
 
 _lock = threading.RLock()
@@ -124,6 +131,10 @@ def _apply_pairs(data: dict) -> dict:
             if not 1 <= val <= 50:
                 raise ValueError(f"{key} 必须在 1..50 之间")
             next_vals[_INT_KEYS[key]] = val
+        elif key in _ENUM_KEYS:
+            if not isinstance(val, str) or val.strip().lower() not in _VALID_REPLY_TAG:
+                raise ValueError(f"{key} 必须是 changed/always/off")
+            next_vals[_ENUM_KEYS[key]] = val.strip().lower()
         else:
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(f"{key} 必须是数字")

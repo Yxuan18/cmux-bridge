@@ -10,7 +10,7 @@
 2. **真正能 100 倍的是等待期的空转工作。** 回合进行中每 2 秒做一次探针：1 次 `cmux rpc`（20 ms 墙钟 + 1 次进程）+ 2 次 2MB transcript 全量解析（15 ms CPU，峰值分配 14 MB × 2）。30 分钟回合 = 900 次子进程、1800 次解析、约 13.5 秒 CPU、12.6 GB 瞬时分配、3.6 GB 读取。改成事件驱动后接近 0（>1000 倍），且回合越长方差越大。
 3. **能拿到 2.5–3 倍的是每次交互的固定开销**，来自 4 处可删的重复工作：`find_live` 先列全量再过滤（116 ms，其中 `tree` 调用是冗余的）、`submit` 再查一次 `input_state`、`events --snapshot` 单独取序号（ack 帧已带）、`resume` 与 `prompt` 同进程却各自查一遍。每消息 21 个进程 → 8 个；323 ms → 约 110 ms。
 4. **一处顺带的能力提升**：prompt 现在作为 argv 传给 `cmux paste`，正文会出现在本机 `ps` 输出里，且受 `ARG_MAX=1MB` 限制。`cmux paste` 支持从 stdin 读（实测可用，官方帮助写明上限 15 MiB）→ 正文不再进进程表，单条长度上限 ×15。
-5. 本方案不新增常驻进程、不新增依赖（kqueue 在标准库 `select` 里）、不改 cc-connect、不直连未文档化的 cmux socket。净代码量下降（删掉 2 个冗余调用、1 个轮询循环）。
+5. 本方案不新增常驻进程、不新增依赖（kqueue 在标准库 `select` 里）、不改 cc-connect、不直连未文档化的 cmux socket。净代码量下降（删掉 2 个冗余调用、1 个轮询循环）。（2026-12-28 复盘：在协议探测 + 自动回退前提下改为原生 cmux socket，见 §10；常驻进程仍未新增。）
 
 | 维度 | 现状（实测） | 方案后（预估） | 倍数 |
 |---|---|---|---|
@@ -161,7 +161,7 @@
 
 | 方案 | 表面收益 | 放弃理由 |
 |---|---|---|
-| 直连 cmux Unix socket（`CMUX_SOCKET_PATH`） | 每次调用省 ~17 ms（exec 11 ms + spawn），消息再快 ~50 ms | 协议未文档化（`cmux rpc` 自述是 "raw v2 method"）；认证靠 `CMUX_SOCKET_CAPABILITY` 环境变量，只在 cmux 终端里存在，cc-connect 换个方式启动就失效；cmux 升级即碎。违背「不牺牲正确性和可维护性」 |
+| ~~直连 cmux Unix socket（`CMUX_SOCKET_PATH`）~~ → **2026-12-28 以 v2 能力探测 + 自动回退方式采纳**（见 §10） | 每次调用省 ~15–17 ms（exec + spawn），消息再快 ~50 ms | 原担心：协议未文档化、认证靠 `CMUX_SOCKET_CAPABILITY`、cmux 升级即碎。Spike 验证：同用户本地 socket 接受原始 NDJSON，`system.capabilities` 可探测 `version == 2` 与必要方法；探测/传输失败自动回退已有 CLI 路径，故保留可维护性 |
 | 常驻 daemon 缓存 sessions / state | `/list`、`resolve` 降到 ~1 ms | 新增常驻资源（违反「不增加资源」），缓存失效要自己重建，还要处理多 ACP 进程并发 |
 | 直接改 cc-connect / 换 ACP 进程模型 | 去掉每消息 24 ms 冷启动、每请求 15 ms Python 起停 | 越界：不替换二进制、不改现有工具 |
 | 去掉 `ps comm` 检查 | 每会话省 2.7 ms | 安全相关（pid 复用后可能是非 claude 进程），收益微不足道 |
@@ -171,7 +171,7 @@
 ## 6. 「100 倍」的诚实分解
 
 - **可 100 倍**：等待期空转（每 2 秒的探针与全量重解析）——从 O(回合秒数) 的进程/CPU/分配降到 O(事件数)，实测下界接近 0；越大回合越明显。
-- **可 2.5–3 倍**：每次交互的桥接固定开销 323 → ~110 ms、进程 21 → 8。剩余 110 ms 的构成：cc-connect 起 Python 24 ms（不可控）+ 3 次 cmux 调用 62 ms（不可控，CLI 契约）+ 本进程内工作 ~20 ms。
+- **可 2.5–3 倍**：每次交互的桥接固定开销 323 → ~110 ms、进程 21 → 8。剩余 110 ms 的构成：cc-connect 起 Python 24 ms（不可控）+ 3 次 cmux 调用 62 ms（不可控，CLI 契约）+ 本进程内工作 ~20 ms。（2026-12-28 之后：Rust 单二进制消除了 Python 24 ms 起停；原生 socket 将 3 次 cmux 调用的 62 ms 降到约 3 ms 往返 + 无 spawn，见 §10。）
 - **物理上限**：端到端耗时 = Feishu 往返（未测）+ cc-connect 进程起停 24 ms + 桥接下界 ~65 ms + **LLM 回合 1–60 秒**。任何桥接优化都改不了最后一项；端到端压到 0 也只快最多 ~6%。
 - **结论**：把「能力」定义成用户能感知的速度，本方案收益 2.5–3 倍；定义成系统在长回合下的资源效率，收益 100–1000 倍；定义成端到端延迟，上限就是 LLM 回合，谈不上 100 倍。
 
@@ -226,3 +226,34 @@ O1–O7 全部落地，未新增依赖、未加常驻进程、未改 cc-connect�
 - hook-less 路径（`input_state.lifecycle=unknown`，如 `tstools`）没有在真实 e2e 里发消息（不碰生产会话）；由单测覆盖（file watch 结束回合、无探针、对话框降级探针、NO_ACK 分支）。
 - 长回合（60 s 以上）的真实 e2e 未跑；等待期 0 调用已由调用日志证明。
 - `DRAFT_PRESENT`、`NO_ACK`、`TIMEOUT` 分支由单测覆盖，未在真实会话重跑。
+
+## 10. 2026-12-28 原生传输 / 进程查询 Spike 与 P0–P2 结果（Rust）
+
+### 10.1 Spike 证据（只读/假服务器；未改 cmux，未向生产会话发消息）
+
+| 项 | 观测 |
+|---|---|
+| cmux socket 路径解析 | `CMUX_SOCKET_PATH` / `CMUX_SOCKET`；否则 `$HOME/.local/state/cmux/last-socket-path`；否则 `$HOME/.local/state/cmux/cmux.sock`。本机生产：`/Users/xuan/.local/state/cmux/cmux.sock`，`access_mode=cmuxOnly` |
+| 协议帧 | CLI 发 `_cmux_capability_v1 <token> <json>\n`；同用户本地连接直接发 `{"id":"…","method":"…","params":{…}}\n` 也被接受；响应 `{"id":"…","ok":true,"result":…}` / `{"id":"…","ok":false,"error":{"code":"…","message":"…"}}`，ID 回显 |
+| 能力探测 | `system.capabilities` 返回 `version: 2`、`access_mode: "cmuxOnly"`、`methods` 列表；已确认 `surface.input_state`、`terminal.paste`、`surface.send_key`、`workspace.create`。`events.stream` 不在 `methods` 列表里但实测可用 |
+| 延迟 | socket connect+close < 0.05 ms；原生 `surface.input_state` RPC 约 1 ms 往返；`events.stream` ack 中位 ~0.99 ms、最大 ~1.05 ms（对比 CLI `events --no-heartbeat` 首帧 ack 15.3–16.7 ms） |
+| 认证/安全边界 | 不读取、不记录、不打印 capability token；不发 `_cmux_capability_v1` 前缀；只访问本用户本地 socket。若 cmux 未来要求 token 或访问模式变化，调用失败后自动回退 CLI；`CMUX_BRIDGE_CMUX_SOCKET=""` 可显式禁用原生传输 |
+| macOS 进程名校验 | `ps -o comm=` 返回 invoked path（如 `~/.local/bin/claude`）；`proc_pidpath`/`proc_name` 返回版本二进制/版本号，语义不等价，**不能**替代。`sysctl [CTL_KERN, KERN_PROCARGS2, pid]` 的第一个 argv 与 `ps -o comm=` 逐字节一致；原生中位 0.005 ms vs `ps` 2.703 ms（约 500×），失败回退 `ps` |
+
+### 10.2 落地（P0–P2）
+
+- **P0-1 原生 socket 客户端**（`rust/src/cmux_socket.rs`）：`system.capabilities` 逐 socket 路径缓存（正 60 s / 负 5 s），要求 `version == 2` 且具备 `surface.input_state`、`terminal.paste`、`surface.send_key`；`input_state` / `paste` / `send_key` / `events.stream` 走原生，`method_not_found` / `unauthorized` 等协议错误标记为不可回退并失效缓存，传输/普通错误走 CLI 回退。`not_found` 视为会话不存在（不触发 CLI）。`events.stream` 在返回前用 `poll` 校验首帧 ack（失败按协议/传输负缓存），避免缺少 `events.stream` 的实现把等待拖到 `NO_ACK`。原生 `paste` 前重新读取 `input_state` 复核草稿/对话框，保留 CLI 自身 guard 的语义。
+- **P0-2 原生进程校验**（`rust/src/discovery.rs`）：`KERN_PROCARGS2` 解析 argc + exec path；失败回退 `ps -o comm= -p`。
+- **P1-3 `/read` 复用 ACP 缓存 hint**：`read_recent_with_hint` 用 hint 跳过 `sessions list`，仍实时 `input_state` 复核并把最新状态写回 hint；标题保留实时状态。
+- **P1-4 `reply_tag = "always"` 不再二次查找**：`control::Outcome.live` 携带 `control::submit` 已解析/复核的 `LiveSession`，ACP 回复标识直接使用并刷新 hint。
+- **P1-5 持久事件流：暂不做**。每回合原生 `events.stream` 已在 paste 前订阅（保留不丢事件保证），单回合 ack ~1 ms；跨回合常驻 hub 只再省每回合 <1 ms 的连接/ack 成本，却要引入跨请求生命周期、重连、订阅者广播、陈旧事件过滤；按当前收益/复杂度判断不划算，记录在此，等真实延迟数据变化再评估。
+- **P2-6 provisioning 进 Rust 单二进制**：`cmux-bridge check|preflight|install`（`rust/src/provision.rs`），默认只预览、`--apply` 才备份后写；不打印 `app_secret`；Python `scripts/enable_production.py` 保留为参考。
+- **P2-7 Python 参考实现冻结**：见 `cmux_bridge/REFERENCE_ONLY.md`；仅修语义 bug 与同步测试，不复制底层性能优化。
+- **P2-8 Rust 集成测试与 CI**：`rust/tests/blackbox.rs` 覆盖 ACP 初始化/列表/恢复/消息/`/read`（含 hint 复用）、CLI 子命令与假 cmux；`.github/workflows/ci.yml` 跑 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、release build 与 Python 差分测试。
+
+### 10.3 验证与边界
+
+- 单元/集成测试全部使用假 cmux 与假 socket；生产 socket 仅做过只读探测（未向生产会话发送内容）。`CMUX_BRIDGE_CMUX_SOCKET=""` 在测试与 CI 中禁用原生 socket，避免误触真实 cmux。
+- 原生协议不是 cmux 的稳定公开契约：已用能力探测 + 失败回退降低维护风险，但不保证未来 cmux 版本自动兼容；若 cmux 升级变更协议，行为回退到 CLI 路径（性能下降但语义不变）。
+- resume 之后的稳态 prompt 路径 cmux 子进程数：0（原为 3）；`session/resume` 与 `/list` 仍用 `cmux sessions list`（低频）。
+- 未做：transcript 索引/缓存、Tokio/async 运行时、修改 cc-connect/cmux。生产配置/二进制替换仍需用户确认后执行。

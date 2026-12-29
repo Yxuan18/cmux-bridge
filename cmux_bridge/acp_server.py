@@ -81,6 +81,8 @@ class AcpServer:
         self._spawn_lock = threading.Lock()
         self._spawn_error: str | None = None
         self._stop = False
+        self._tag_lock = threading.Lock()
+        self._last_tagged_sid: str | None = None
         self._cfg_lock = threading.Lock()
         self._self_path = config.SELF_PATH
         self._bin_baseline = _binary_stamp(self._self_path)
@@ -154,6 +156,39 @@ class AcpServer:
                 },
             },
         )
+
+    def _decorate_reply(self, sid: str, hint, out) -> str:
+        """Optionally append one session identity line to a successful reply."""
+        live = out.live
+        if live is not None:
+            # control.submit already resolved (and revalidated) the session;
+            # keep the hint fresh for the next prompt and for /read.
+            self._hints[sid] = live
+        if not out.ok:
+            return out.text
+        mode = config.REPLY_TAG
+        if mode == "off":
+            return out.text
+        if mode != "always":
+            with self._tag_lock:
+                if self._last_tagged_sid == sid:
+                    return out.text
+        if live is None:
+            # Legacy callers / tests whose Outcome carries no live session.
+            try:
+                lk = discovery.lookup(sid, hint=hint)
+            except Exception:
+                return out.text
+            live = lk.live
+            if live is None:
+                return out.text
+            self._hints[sid] = live
+        tag = messages.reply_tag(live.name, live.state)
+        if not tag:
+            return out.text
+        with self._tag_lock:
+            self._last_tagged_sid = sid
+        return f"{out.text}\n\n{tag}" if out.text else tag
 
     # ---- dispatch --------------------------------------------------------
     def feed_line(self, raw: str) -> None:
@@ -329,7 +364,10 @@ class AcpServer:
             rest = text[len("/read") :].strip()
             if rest.isdigit():
                 n = max(1, min(50, int(rest)))
-            out = control.read_recent(sid, n)
+            hint = self._hints.get(sid)
+            out = control.read_recent(sid, n, hint=hint) if hint is not None else control.read_recent(sid, n)
+            if out.live is not None:
+                self._hints[sid] = out.live
             self._emit_text(sid, out.text if out.ok else f"⚠️ {out.text}")
             self._reply_result(mid, {"stopReason": "end_turn"})
             self._maybe_auto_reload()
@@ -348,14 +386,15 @@ class AcpServer:
             with self._inflight_lock:
                 self._inflight.pop(sid, None)
 
+        reply_text = self._decorate_reply(sid, hint, out)
         if out.ok:
-            self._emit_text(sid, out.text)
+            self._emit_text(sid, reply_text)
         elif out.code == "CANCELLED":
-            self._emit_text(sid, out.text)
+            self._emit_text(sid, reply_text)
         else:
             self._emit_text(sid, f"⚠️ {out.text}")
         self._reply_result(mid, {"stopReason": out.stop_reason if out.ok else "end_turn"})
-        log_event("acp_prompt_done", session=sid[:8], ok=out.ok, code=out.code, reply_chars=len(out.text))
+        log_event("acp_prompt_done", session=sid[:8], ok=out.ok, code=out.code, reply_chars=len(reply_text))
         self._maybe_auto_reload()
 
     def _handle_reload(self, mid, sid, cfg_changed: bool, cfg_err: str | None) -> None:

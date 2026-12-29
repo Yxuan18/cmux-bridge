@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from cmux_bridge import config, control, discovery, events, transcript  # noqa: E402
+from cmux_bridge import acp_server, config, control, discovery, events, transcript  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 SFACE = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
@@ -437,6 +437,9 @@ class SubmitTests(FakeCmuxCase):
             out = control.submit(SID, "hello", threading.Event(), hint=hint)
         self.assertTrue(out.ok, out)
         self.assertEqual(out.text, "PONG")
+        self.assertIsNotNone(out.live)
+        self.assertEqual(out.live.session_id, SID)
+        self.assertEqual(out.live.surface_id, SFACE)
         cmds = self._cmds()
         self.assertNotIn("sessions", cmds)  # hint reused from resume
         self.assertNotIn("tree", cmds)
@@ -445,6 +448,125 @@ class SubmitTests(FakeCmuxCase):
         pasted = [c for c in self._calls() if c["argv"][0] == "paste"][0]
         self.assertEqual(pasted["stdin"], "hello")
         self.assertNotIn("hello", " ".join(pasted["argv"]))
+
+
+class ReadHintTests(FakeCmuxCase):
+    def setUp(self):
+        super().setUp()
+        for p in (
+            mock.patch.object(config, "CONFIG_FILE", None),
+            mock.patch.object(config, "SELF_PATH", None),
+        ):
+            p.start()
+            self._patches.append(p)
+        self.tpath = self.tmp / "transcript.jsonl"
+        self.tpath.write_text(
+            json.dumps(
+                {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}},
+                ensure_ascii=False,
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "PONG"}],
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.sessions.append(_rec(tpath=str(self.tpath)))
+        self.states[SFACE] = _ist(SFACE, "empty", "idle")
+        self._write_json("sessions.json", {"sessions": self.sessions})
+        self._write_json("states.json", self.states)
+        self.hint = discovery.LiveSession(
+            session_id=SID,
+            surface_id=SFACE,
+            workspace_id="W",
+            cwd="/Users/xuan/SEC/chat",
+            name="chat",
+            state="等待输入",
+            pid=123,
+            updated_at=0.0,
+            updated_at_iso="",
+            transcript_path=str(self.tpath),
+            hook_lifecycle="idle",
+        )
+
+    def _read(self, srv, mid=1, text="/read"):
+        sent = []
+        srv._send = lambda obj: sent.append(obj)
+        srv.feed_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "method": "session/prompt",
+                    "params": {"sessionId": SID, "prompt": [{"type": "text", "text": text}]},
+                }
+            )
+        )
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            for m in sent:
+                if m.get("id") == mid:
+                    chunks = [x for x in sent if x.get("method") == "session/update"]
+                    return chunks[-1]["params"]["update"]["content"]["text"]
+            time.sleep(0.01)
+        self.fail(f"no response; sent={sent}")
+
+    def test_read_with_hint_skips_sessions_list_and_keeps_state_live(self):
+        # The cached hint says idle, but the RPC now reports running: the
+        # header must show the fresh state and the hint must be refreshed.
+        self.states[SFACE] = _ist(SFACE, "empty", "running")
+        self._write_json("states.json", self.states)
+        srv = acp_server.AcpServer()
+        srv._hints[SID] = self.hint
+        txt = self._read(srv)
+        cmds = self._cmds()
+        self.assertNotIn("sessions", cmds)
+        self.assertIn("rpc", cmds)
+        self.assertIn("PONG", txt)
+        self.assertIn("正在运行", txt)
+        self.assertEqual(srv._hints[SID].state, "正在运行")
+
+    def test_read_without_hint_falls_back_to_full_lookup(self):
+        srv = acp_server.AcpServer()
+        txt = self._read(srv)
+        cmds = self._cmds()
+        self.assertIn("sessions", cmds)
+        self.assertIn("rpc", cmds)
+        self.assertIn("PONG", txt)
+        self.assertIn("等待输入", txt)
+        self.assertEqual(srv._hints[SID].state, "等待输入")
+
+    def test_read_with_stale_hint_falls_back_to_full_lookup(self):
+        stale = discovery.LiveSession(
+            session_id=SID,
+            surface_id=SFACE2,  # not_found in states.json -> hint is stale
+            workspace_id="W",
+            cwd="/Users/xuan/SEC/chat",
+            name="chat",
+            state="等待输入",
+            pid=123,
+            updated_at=0.0,
+            updated_at_iso="",
+            transcript_path=str(self.tpath),
+            hook_lifecycle="idle",
+        )
+        srv = acp_server.AcpServer()
+        srv._hints[SID] = stale
+        txt = self._read(srv)
+        cmds = self._cmds()
+        self.assertIn("sessions", cmds)
+        self.assertIn("PONG", txt)
+        self.assertEqual(srv._hints[SID].surface_id, SFACE)
 
 
 if __name__ == "__main__":

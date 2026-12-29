@@ -1,12 +1,12 @@
 //! Submit prompts to existing cmux Claude Code surfaces, wait for the turn, cancel.
 
 use crate::config::Config;
-use crate::discovery::{self, LiveSession};
+use crate::discovery::{self, cmux_socket, LiveSession};
 use crate::events::{self, EventStream, Wake};
 use crate::messages;
 use crate::state::{self, LockError, SessionLock};
 use crate::transcript;
-use crate::util::{log_event, run, truncate_chars, tail_chars, RunError};
+use crate::util::{log_event, run, tail_chars, truncate_chars, CmdOutput, RunError};
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,14 +21,35 @@ pub struct Outcome {
     pub code: &'static str,
     pub text: String,
     pub stop_reason: &'static str,
+    /// The session resolved during this operation, when available. Carrying it
+    /// avoids a second lookup solely to render the reply identity tag.
+    pub live: Option<LiveSession>,
 }
 
 impl Outcome {
     fn new(ok: bool, code: &'static str, text: String) -> Outcome {
-        Outcome { ok, code, text, stop_reason: "end_turn" }
+        Outcome {
+            ok,
+            code,
+            text,
+            stop_reason: "end_turn",
+            live: None,
+        }
     }
     fn with_stop(ok: bool, code: &'static str, text: String, stop_reason: &'static str) -> Outcome {
-        Outcome { ok, code, text, stop_reason }
+        Outcome {
+            ok,
+            code,
+            text,
+            stop_reason,
+            live: None,
+        }
+    }
+    fn carrying_live(mut self, live: &LiveSession) -> Outcome {
+        if self.live.is_none() {
+            self.live = Some(live.clone());
+        }
+        self
     }
 }
 
@@ -45,7 +66,12 @@ pub struct CancelToken {
 
 impl CancelToken {
     pub fn new() -> Arc<CancelToken> {
-        Arc::new(CancelToken { inner: Mutex::new(CancelInner { set: false, waker: None }) })
+        Arc::new(CancelToken {
+            inner: Mutex::new(CancelInner {
+                set: false,
+                waker: None,
+            }),
+        })
     }
 
     pub fn set(&self) {
@@ -71,7 +97,51 @@ impl CancelToken {
     }
 }
 
-fn paste(cfg: &Config, surface_id: &str, text: &str) -> Result<crate::util::CmdOutput, RunError> {
+fn failed_cmd(stderr: String) -> Result<CmdOutput, RunError> {
+    Ok(CmdOutput {
+        returncode: 1,
+        stdout: String::new(),
+        stderr,
+    })
+}
+
+fn paste(cfg: &Config, surface_id: &str, text: &str) -> Result<CmdOutput, RunError> {
+    // Prefer the native v2 socket (no process spawn). Before pasting, re-read
+    // input_state as the CLI's own guard does, so a draft/dialog that appeared
+    // after the caller's earlier check still blocks the write. Transport or
+    // protocol mismatches fall back to the CLI; a definitive server decision
+    // (draft/dialog/not_found) is returned as a failed command result.
+    let mut native_ok = true;
+    match cmux_socket::input_state(cfg, surface_id) {
+        Ok(v) => {
+            let st = v.get("state").and_then(Value::as_str);
+            let lc = v.get("lifecycle").and_then(Value::as_str);
+            if st == Some("draft") {
+                return failed_cmd("draft_present".to_string());
+            }
+            if st == Some("dialog") || lc == Some("needsInput") {
+                return failed_cmd("dialog_open".to_string());
+            }
+            if st != Some("empty") {
+                return failed_cmd(format!("state_{}", st.unwrap_or("unknown")));
+            }
+        }
+        Err(e) if !e.is_fallback() => return failed_cmd(e.describe()),
+        Err(_) => native_ok = false,
+    }
+    if native_ok {
+        match cmux_socket::paste(cfg, surface_id, text) {
+            Ok(_) => {
+                return Ok(CmdOutput {
+                    returncode: 0,
+                    stdout: "OK".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            Err(e) if !e.is_fallback() => return failed_cmd(e.describe()),
+            Err(_) => {}
+        }
+    }
     // argv list, shell=false. "--submit -" makes cmux read the prompt from
     // stdin: the text stays out of the process table (ps) and is not bounded
     // by ARG_MAX.
@@ -84,6 +154,34 @@ fn paste(cfg: &Config, surface_id: &str, text: &str) -> Result<crate::util::CmdO
         "-".to_string(),
     ];
     run(&argv, Some(cfg.cs_timeout), Some(text))
+}
+
+fn send_key(cfg: &Config, surface_id: &str, key: &str) -> Result<CmdOutput, RunError> {
+    match cmux_socket::send_key(cfg, surface_id, key) {
+        Ok(_) => {
+            return Ok(CmdOutput {
+                returncode: 0,
+                stdout: "OK".to_string(),
+                stderr: String::new(),
+            })
+        }
+        Err(e) if !e.is_fallback() => {
+            return Ok(CmdOutput {
+                returncode: 1,
+                stdout: String::new(),
+                stderr: e.describe(),
+            })
+        }
+        Err(_) => {}
+    }
+    let argv = vec![
+        cfg.cmux_bin.clone(),
+        "send-key".to_string(),
+        "--surface".to_string(),
+        surface_id.to_string(),
+        key.to_string(),
+    ];
+    run(&argv, Some(cfg.cs_timeout), None)
 }
 
 fn first_line(s: &str) -> String {
@@ -129,10 +227,7 @@ fn open_stream(cfg: &Config, tx: &Sender<Wake>) -> Option<EventStream> {
         _ => return None,
     };
     let gen2 = events::next_gen();
-    match EventStream::open(cfg, Some(seq), gen2, tx.clone()) {
-        Ok(s2) => Some(s2),
-        Err(_) => None,
-    }
+    EventStream::open(cfg, Some(seq), gen2, tx.clone()).ok()
 }
 
 pub fn submit(
@@ -156,7 +251,11 @@ pub fn submit(
             return Outcome::new(false, "BUSY", messages::busy_lock(&name));
         }
         Err(LockError::Io(e)) => {
-            return Outcome::new(false, "INTERNAL", messages::internal(&format!("OSError: {}", e)))
+            return Outcome::new(
+                false,
+                "INTERNAL",
+                messages::internal(&format!("OSError: {}", e)),
+            )
         }
     };
     let result = submit_locked(cfg, session_id, text, cancel, hint);
@@ -178,37 +277,73 @@ fn submit_locked(
     let lk = match discovery::lookup(cfg, session_id, hint, true) {
         Ok(l) => l,
         Err(e) => {
-            log_event(cfg, "submit_cmux_error", json!({"detail": truncate_chars(&e.0, 200)}));
-            return Ok(Outcome::new(false, "CMUX_SOCKET_DOWN", messages::cmux_down()));
+            log_event(
+                cfg,
+                "submit_cmux_error",
+                json!({"detail": truncate_chars(&e.0, 200)}),
+            );
+            return Ok(Outcome::new(
+                false,
+                "CMUX_SOCKET_DOWN",
+                messages::cmux_down(),
+            ));
         }
     };
     let Some(live) = lk.live else {
-        return Ok(Outcome::new(false, "SESSION_GONE", messages::session_gone("")));
+        return Ok(Outcome::new(
+            false,
+            "SESSION_GONE",
+            messages::session_gone(""),
+        ));
     };
     let Some(ist) = lk.ist else {
         // input_state unreadable (timeout / bad JSON); never guess.
-        return Ok(Outcome::new(false, "STATE_UNKNOWN", messages::state_unknown(&live.name)));
+        return Ok(Outcome::new(
+            false,
+            "STATE_UNKNOWN",
+            messages::state_unknown(&live.name),
+        ));
     };
 
     let st = ist.get("state").and_then(Value::as_str);
     let lc = ist.get("lifecycle").and_then(Value::as_str);
     if st == Some("dialog") || lc == Some("needsInput") {
-        return Ok(Outcome::new(false, "DIALOG_OPEN", messages::dialog_open(&live.name)));
+        return Ok(Outcome::new(
+            false,
+            "DIALOG_OPEN",
+            messages::dialog_open(&live.name),
+        ));
     }
     if st == Some("draft") {
-        return Ok(Outcome::new(false, "DRAFT_PRESENT", messages::draft_present(&live.name)));
+        return Ok(Outcome::new(
+            false,
+            "DRAFT_PRESENT",
+            messages::draft_present(&live.name),
+        ));
     }
     if st != Some("empty") {
         // Plain shells and unrecognised screens report state=unknown.
-        return Ok(Outcome::new(false, "STATE_UNKNOWN", messages::state_unknown(&live.name)));
+        return Ok(Outcome::new(
+            false,
+            "STATE_UNKNOWN",
+            messages::state_unknown(&live.name),
+        ));
     }
     if lc == Some("running") && live.hook_lifecycle == "running" {
-        return Ok(Outcome::new(false, "BUSY", messages::busy_running(&live.name)));
+        return Ok(Outcome::new(
+            false,
+            "BUSY",
+            messages::busy_running(&live.name),
+        ));
     }
 
     let h = state::prompt_hash(session_id, text);
     if state::is_duplicate(cfg, &h) {
-        return Ok(Outcome::new(false, "DUPLICATE", messages::duplicate()));
+        return Ok(Outcome::new(
+            false,
+            "DUPLICATE",
+            messages::duplicate(cfg.dedup_window),
+        ));
     }
 
     let baseline = transcript::size(&live.transcript_path);
@@ -243,14 +378,30 @@ fn submit_locked(
                 "submit_paste_failed",
                 json!({"session": truncate_chars(session_id, 8), "rc": cp.returncode}),
             );
+            // `live` is attached below on every returned Outcome so the reply
+            // identity tag never needs a second session lookup.
             match guard_reason(&detail) {
                 Some("DRAFT_PRESENT") => {
-                    return Ok(Outcome::new(false, "DRAFT_PRESENT", messages::draft_present(&live.name)))
+                    return Ok(Outcome::new(
+                        false,
+                        "DRAFT_PRESENT",
+                        messages::draft_present(&live.name),
+                    ))
                 }
                 Some("DIALOG_OPEN") => {
-                    return Ok(Outcome::new(false, "DIALOG_OPEN", messages::dialog_open(&live.name)))
+                    return Ok(Outcome::new(
+                        false,
+                        "DIALOG_OPEN",
+                        messages::dialog_open(&live.name),
+                    ))
                 }
-                _ => return Ok(Outcome::new(false, "CMD_FAILED", messages::cmd_failed(&detail))),
+                _ => {
+                    return Ok(Outcome::new(
+                        false,
+                        "CMD_FAILED",
+                        messages::cmd_failed(&detail),
+                    ))
+                }
             }
         }
         state::remember(cfg, &h);
@@ -259,10 +410,20 @@ fn submit_locked(
             "submit_pasted",
             json!({"session": truncate_chars(session_id, 8), "surface": live.surface_id, "chars": text.chars().count()}),
         );
-        Ok(wait_turn(cfg, &live, baseline, Some(&ist), stream.as_ref(), &tx, rx, cancel, text))
+        Ok(wait_turn(
+            cfg,
+            &live,
+            baseline,
+            Some(&ist),
+            stream.as_ref(),
+            &tx,
+            rx,
+            cancel,
+            text,
+        ))
     })();
     drop(stream);
-    result
+    result.map(|o| o.carrying_live(&live))
 }
 
 fn final_text(entries: &[Value]) -> Option<String> {
@@ -339,7 +500,11 @@ fn probe_turn(
         if i.get("state").and_then(Value::as_str) == Some("dialog")
             || i.get("lifecycle").and_then(Value::as_str) == Some("needsInput")
         {
-            return Some(Outcome::new(false, "DIALOG_OPEN", messages::dialog_during_turn(&live.name)));
+            return Some(Outcome::new(
+                false,
+                "DIALOG_OPEN",
+                messages::dialog_during_turn(&live.name),
+            ));
         }
     }
     let entries = drain_entries(&live.transcript_path, offset);
@@ -351,6 +516,7 @@ fn probe_turn(
 /// sessions whose hooks don't report, and gets the reply as soon as it is
 /// written). Only sessions without a lifecycle report — no hook events at all
 /// — fall back to a timed input_state re-check (dialog detection needs it).
+#[allow(clippy::too_many_arguments)]
 fn wait_turn(
     cfg: &Config,
     live: &LiveSession,
@@ -390,14 +556,27 @@ fn wait_turn(
         let now = Instant::now();
         if let Some(c) = cancel {
             if c.is_set() {
-                return Outcome::with_stop(false, "CANCELLED", messages::cancelled(&live.name), "cancelled");
+                return Outcome::with_stop(
+                    false,
+                    "CANCELLED",
+                    messages::cancelled(&live.name),
+                    "cancelled",
+                );
             }
         }
         if now >= deadline {
-            return Outcome::new(false, "TIMEOUT", messages::timeout(&live.name));
+            return Outcome::new(
+                false,
+                "TIMEOUT",
+                messages::timeout(&live.name, cfg.turn_timeout),
+            );
         }
         if !acked && now >= ack_deadline {
-            return Outcome::new(false, "NO_ACK", messages::no_ack(&live.name));
+            return Outcome::new(
+                false,
+                "NO_ACK",
+                messages::no_ack(&live.name, cfg.ack_timeout),
+            );
         }
         let mut wait = deadline.saturating_duration_since(now);
         if !acked {
@@ -422,7 +601,12 @@ fn wait_turn(
         };
         match wake {
             Wake::Cancel => {
-                return Outcome::with_stop(false, "CANCELLED", messages::cancelled(&live.name), "cancelled")
+                return Outcome::with_stop(
+                    false,
+                    "CANCELLED",
+                    messages::cancelled(&live.name),
+                    "cancelled",
+                )
             }
             Wake::File => {
                 let entries = drain_entries(&path, &mut offset);
@@ -444,7 +628,12 @@ fn wait_turn(
                 }
                 let name = ev.get("name").and_then(Value::as_str).unwrap_or("");
                 if name == EV_CANCEL {
-                    return Outcome::with_stop(false, "CANCELLED", messages::cancelled(&live.name), "cancelled");
+                    return Outcome::with_stop(
+                        false,
+                        "CANCELLED",
+                        messages::cancelled(&live.name),
+                        "cancelled",
+                    );
                 }
                 if name == EV_FILE {
                     let entries = drain_entries(&path, &mut offset);
@@ -485,7 +674,11 @@ fn wait_turn(
                         }
                     }
                     "agent.hook.SessionEnd" => {
-                        return Outcome::new(false, "SESSION_GONE", messages::session_ended(&live.name))
+                        return Outcome::new(
+                            false,
+                            "SESSION_GONE",
+                            messages::session_ended(&live.name),
+                        )
                     }
                     _ => {}
                 }
@@ -509,17 +702,14 @@ pub fn cancel(cfg: &Config, session_id: &str) -> Outcome {
     if ist.get("state").and_then(Value::as_str) == Some("dialog") || lc == Some("needsInput") {
         return Outcome::new(false, "DIALOG_OPEN", messages::dialog_open(&live.name));
     }
-    let argv = vec![
-        cfg.cmux_bin.clone(),
-        "send-key".to_string(),
-        "--surface".to_string(),
-        live.surface_id.clone(),
-        "esc".to_string(),
-    ];
-    let cp = match run(&argv, Some(cfg.cs_timeout), None) {
+    let cp = match send_key(cfg, &live.surface_id, "esc") {
         Ok(cp) => cp,
-        Err(RunError::Timeout(_)) => return Outcome::new(false, "CMUX_TIMEOUT", messages::cmux_timeout()),
-        Err(RunError::Io(_)) => return Outcome::new(false, "CMUX_SOCKET_DOWN", messages::cmux_down()),
+        Err(RunError::Timeout(_)) => {
+            return Outcome::new(false, "CMUX_TIMEOUT", messages::cmux_timeout())
+        }
+        Err(RunError::Io(_)) => {
+            return Outcome::new(false, "CMUX_SOCKET_DOWN", messages::cmux_down())
+        }
     };
     if cp.returncode != 0 {
         let a = first_line(&cp.stderr);
@@ -555,8 +745,18 @@ pub fn cancel(cfg: &Config, session_id: &str) -> Outcome {
     Outcome::new(true, "OK", messages::cancelled(&live.name))
 }
 
+#[allow(dead_code)]
 pub fn read_recent(cfg: &Config, session_id: &str, n: Option<usize>) -> Outcome {
-    let lk = match discovery::lookup(cfg, session_id, None, false) {
+    read_recent_with_hint(cfg, session_id, None, n)
+}
+
+pub fn read_recent_with_hint(
+    cfg: &Config,
+    session_id: &str,
+    hint: Option<&LiveSession>,
+    n: Option<usize>,
+) -> Outcome {
+    let lk = match discovery::lookup(cfg, session_id, hint, true) {
         Ok(l) => l,
         Err(_) => return Outcome::new(false, "CMUX_SOCKET_DOWN", messages::cmux_down()),
     };
@@ -564,7 +764,8 @@ pub fn read_recent(cfg: &Config, session_id: &str, n: Option<usize>) -> Outcome 
         return Outcome::new(false, "SESSION_GONE", messages::session_gone(""));
     };
     if live.transcript_path.is_empty() {
-        return Outcome::new(false, "STATE_UNKNOWN", messages::read_no_path(&live.name));
+        return Outcome::new(false, "STATE_UNKNOWN", messages::read_no_path(&live.name))
+            .carrying_live(&live);
     }
     let count = match n {
         Some(v) if v > 0 => v,
@@ -572,14 +773,19 @@ pub fn read_recent(cfg: &Config, session_id: &str, n: Option<usize>) -> Outcome 
     };
     let (shown, txt) = transcript::summary_with_count(&live.transcript_path, count, 800);
     if shown == 0 || txt == transcript::EMPTY_SUMMARY {
-        return Outcome::new(true, "OK", messages::read_empty(&live.name));
+        return Outcome::new(true, "OK", messages::read_empty(&live.name, &live.state))
+            .carrying_live(&live);
     }
-    let mut out = format!("{}\n{}", messages::read_header(&live.name, shown), txt);
+    let mut out = format!(
+        "{}\n{}",
+        messages::read_header(&live.name, shown, &live.state),
+        txt
+    );
     if shown >= count && count <= cfg.read_default {
         out.push_str("\n\n");
         out.push_str(&messages::read_more_hint());
     }
-    Outcome::new(true, "OK", out)
+    Outcome::new(true, "OK", out).carrying_live(&live)
 }
 
 #[cfg(test)]
@@ -588,8 +794,9 @@ mod tests {
     use crate::testutil::{cfg_for, temp_dir, write_file};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     const SID: &str = "11111111-2222-3333-4444-555555555555";
@@ -607,9 +814,9 @@ mod tests {
     #[test]
     fn ack_in_matches_full_or_tail() {
         let u = json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hello world"}});
-        assert!(ack_in(&[u.clone()], "hello world"));
-        assert!(ack_in(&[u.clone()], "  hello world  "));
-        assert!(!ack_in(&[u.clone()], "something else"));
+        assert!(ack_in(std::slice::from_ref(&u), "hello world"));
+        assert!(ack_in(std::slice::from_ref(&u), "  hello world  "));
+        assert!(!ack_in(std::slice::from_ref(&u), "something else"));
         assert!(!ack_in(&[u], ""));
         let long = "a".repeat(250);
         let u2 = json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": format!("prefix {}", long)}});
@@ -625,7 +832,8 @@ mod tests {
     }
 
     fn user_line(text: &str) -> String {
-        json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": text}}).to_string()
+        json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": text}})
+            .to_string()
     }
 
     fn fake_cmux(dir: &std::path::Path, reply: &str) -> String {
@@ -652,7 +860,10 @@ esac
         );
         write_file(&script, &body);
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        write_file(&dir.join("paste_line.jsonl"), &format!("{}\n{}\n", user_line("hello"), assistant_line(reply)));
+        write_file(
+            &dir.join("paste_line.jsonl"),
+            &format!("{}\n{}\n", user_line("hello"), assistant_line(reply)),
+        );
         script.to_string_lossy().into_owned()
     }
 
@@ -660,7 +871,6 @@ esac
         dir: std::path::PathBuf,
         cfg: Config,
         child: std::process::Child,
-        pid: i64,
         live: LiveSession,
     }
 
@@ -696,7 +906,8 @@ esac
         write_file(&dir.join("sessions.json"), &sessions.to_string());
         write_file(
             &dir.join(format!("state_{}.json", SFACE)),
-            &json!({"surface_id": SFACE, "state": ist_state, "lifecycle": ist_lifecycle}).to_string(),
+            &json!({"surface_id": SFACE, "state": ist_state, "lifecycle": ist_lifecycle})
+                .to_string(),
         );
         let live = LiveSession {
             session_id: SID.to_string(),
@@ -711,7 +922,12 @@ esac
             transcript_path: transcript.to_string_lossy().into_owned(),
             hook_lifecycle: hook.to_string(),
         };
-        FakeEnv { dir, cfg, child, pid, live }
+        FakeEnv {
+            dir,
+            cfg,
+            child,
+            live,
+        }
     }
 
     fn ist_of(env: &FakeEnv) -> Value {
@@ -727,13 +943,29 @@ esac
         assert!(out.ok, "{:?}", out);
         assert_eq!(out.code, "OK");
         assert_eq!(out.text, "PONG");
+        let live = out.live.expect("submit carries resolved live session");
+        assert_eq!(live.name, "chat");
         let log = std::fs::read_to_string(env.dir.join("log")).unwrap();
-        let cmds: Vec<&str> = log.lines().map(|l| l.split(' ').next().unwrap_or("")).collect();
-        assert!(!cmds.contains(&"sessions"), "hint should skip sessions list: {:?}", cmds);
+        let cmds: Vec<&str> = log
+            .lines()
+            .map(|l| l.split(' ').next().unwrap_or(""))
+            .collect();
+        assert!(
+            !cmds.contains(&"sessions"),
+            "hint should skip sessions list: {:?}",
+            cmds
+        );
         assert!(!cmds.contains(&"tree"));
         assert!(cmds.contains(&"paste"));
-        assert_eq!(std::fs::read_to_string(env.dir.join("paste_stdin")).unwrap(), "hello");
-        assert!(!log.contains("hello"), "prompt text must not appear in argv: {}", log);
+        assert_eq!(
+            std::fs::read_to_string(env.dir.join("paste_stdin")).unwrap(),
+            "hello"
+        );
+        assert!(
+            !log.contains("hello"),
+            "prompt text must not appear in argv: {}",
+            log
+        );
     }
 
     #[test]
@@ -754,7 +986,12 @@ esac
         let out = submit(&env.cfg, SID, "hello", None, None);
         assert!(!out.ok);
         assert_eq!(out.code, "DRAFT_PRESENT");
-        assert!(!env.dir.join("log").exists() || !std::fs::read_to_string(env.dir.join("log")).unwrap().contains("paste"));
+        assert!(
+            !env.dir.join("log").exists()
+                || !std::fs::read_to_string(env.dir.join("log"))
+                    .unwrap()
+                    .contains("paste")
+        );
 
         let env = setup("PONG", "idle", "idle", "dialog");
         let out = submit(&env.cfg, SID, "hello", None, None);
@@ -773,11 +1010,25 @@ esac
         let path = env.live.transcript_path.clone();
         let t = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             use std::io::Write;
-            f.write_all(format!("{}\n{}\n", user_line("hello"), assistant_line("PONG")).as_bytes()).unwrap();
+            f.write_all(format!("{}\n{}\n", user_line("hello"), assistant_line("PONG")).as_bytes())
+                .unwrap();
         });
-        let out = wait_turn(&env.cfg, &env.live, 0, Some(&ist), None, &tx, rx, None, "hello");
+        let out = wait_turn(
+            &env.cfg,
+            &env.live,
+            0,
+            Some(&ist),
+            None,
+            &tx,
+            rx,
+            None,
+            "hello",
+        );
         t.join().unwrap();
         assert!(out.ok);
         assert_eq!(out.text, "PONG");
@@ -795,16 +1046,30 @@ esac
         let path = env.live.transcript_path.clone();
         let t = thread::spawn(move || {
             thread::sleep(Duration::from_millis(150));
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             use std::io::Write;
-            f.write_all(format!("{}\n", assistant_line("LATE-REPLY")).as_bytes()).unwrap();
+            f.write_all(format!("{}\n", assistant_line("LATE-REPLY")).as_bytes())
+                .unwrap();
         });
         let tx2 = tx.clone();
         let ev = json!({"name": "agent.hook.Stop", "surface_id": SFACE});
         thread::spawn(move || {
             let _ = tx2.send(Wake::Event { gen, ev });
         });
-        let out = wait_turn(&env.cfg, &env.live, 0, Some(&ist), Some(&stream), &tx, rx, None, "hello");
+        let out = wait_turn(
+            &env.cfg,
+            &env.live,
+            0,
+            Some(&ist),
+            Some(&stream),
+            &tx,
+            rx,
+            None,
+            "hello",
+        );
         t.join().unwrap();
         assert!(out.ok, "{:?}", out);
         assert_eq!(out.text, "LATE-REPLY");
@@ -824,7 +1089,17 @@ esac
         thread::spawn(move || {
             let _ = tx2.send(Wake::Event { gen, ev });
         });
-        let out = wait_turn(&env.cfg, &env.live, 0, Some(&ist), Some(&stream), &tx, rx, None, "hello");
+        let out = wait_turn(
+            &env.cfg,
+            &env.live,
+            0,
+            Some(&ist),
+            Some(&stream),
+            &tx,
+            rx,
+            None,
+            "hello",
+        );
         assert!(!out.ok);
         assert_eq!(out.code, "NO_TEXT");
     }
@@ -843,7 +1118,17 @@ esac
             let _ = tx2.send(Wake::Cancel);
         });
         let t0 = Instant::now();
-        let out = wait_turn(&env.cfg, &env.live, 0, Some(&ist), None, &tx, rx, Some(&cancel), "hello");
+        let out = wait_turn(
+            &env.cfg,
+            &env.live,
+            0,
+            Some(&ist),
+            None,
+            &tx,
+            rx,
+            Some(&cancel),
+            "hello",
+        );
         assert!(!out.ok);
         assert_eq!(out.code, "CANCELLED");
         assert_eq!(out.stop_reason, "cancelled");
@@ -860,7 +1145,17 @@ esac
         );
         let ist = ist_of(&env);
         let (tx, rx) = mpsc::channel::<Wake>();
-        let out = wait_turn(&env.cfg, &env.live, 0, Some(&ist), None, &tx, rx, None, "hello");
+        let out = wait_turn(
+            &env.cfg,
+            &env.live,
+            0,
+            Some(&ist),
+            None,
+            &tx,
+            rx,
+            None,
+            "hello",
+        );
         assert!(!out.ok);
         assert_eq!(out.code, "DIALOG_OPEN");
     }
@@ -874,7 +1169,12 @@ esac
         );
         let out = read_recent(&env.cfg, SID, Some(2));
         assert!(out.ok);
-        assert!(out.text.starts_with("📋 「chat」最近 2 条："), "{}", out.text);
+        assert!(
+            out.text
+                .starts_with("📋 「chat」 · 💤 等待输入 · 最近 2 条："),
+            "{}",
+            out.text
+        );
         assert!(out.text.contains("你：hello"));
         assert!(out.text.contains("Claude：PONG"));
     }
@@ -885,7 +1185,11 @@ esac
         let out = cancel(&env.cfg, SID);
         assert!(out.ok, "{:?}", out);
         let log = std::fs::read_to_string(env.dir.join("log")).unwrap();
-        assert!(log.contains("send-key --surface AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE esc"), "{}", log);
+        assert!(
+            log.contains("send-key --surface AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE esc"),
+            "{}",
+            log
+        );
 
         let env2 = setup("PONG", "idle", "idle", "dialog");
         let out2 = cancel(&env2.cfg, SID);
@@ -893,5 +1197,187 @@ esac
         assert_eq!(out2.code, "DIALOG_OPEN");
         let log2 = std::fs::read_to_string(env2.dir.join("log")).unwrap_or_default();
         assert!(!log2.contains("send-key"), "{}", log2);
+    }
+
+    struct SockSrv {
+        stop: std::sync::Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for SockSrv {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.path);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn start_sock_server(
+        sock: std::path::PathBuf,
+        version: i64,
+        state: &'static str,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> SockSrv {
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let h = thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let seen = seen.clone();
+                        thread::spawn(move || {
+                            let mut rdr = std::io::BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if std::io::BufRead::read_line(&mut rdr, &mut line).is_err() {
+                                return;
+                            }
+                            let req: Value =
+                                serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                            let id = req
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let method = req
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            seen.lock().unwrap().push(req.clone());
+                            let result = if method == "system.capabilities" {
+                                json!({"version": version, "methods": ["surface.input_state", "terminal.paste", "surface.send_key"]})
+                            } else if method == "surface.input_state" {
+                                let lifecycle = if state == "dialog" {
+                                    "needsInput"
+                                } else {
+                                    "idle"
+                                };
+                                json!({
+                                    "surface_id": req["params"]["surface_id"],
+                                    "state": state,
+                                    "lifecycle": lifecycle
+                                })
+                            } else {
+                                json!({})
+                            };
+                            let resp = json!({"id": id, "ok": true, "result": result});
+                            use std::io::Write;
+                            let _ = stream.write_all(resp.to_string().as_bytes());
+                            let _ = stream.write_all(b"\n");
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        SockSrv {
+            stop,
+            handle: Some(h),
+            path: sock,
+        }
+    }
+
+    #[test]
+    fn paste_and_send_key_prefer_native_socket() {
+        let dir = temp_dir("cmux-bridge-rs-ctl-sock-");
+        let sock = dir.join("cmux.sock");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let srv = start_sock_server(sock, 2, "empty", seen.clone());
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_bin = "/nonexistent/cmux".to_string();
+        cfg.cmux_socket = Some(srv.path.clone());
+        let cp = paste(&cfg, SFACE, "hello native").unwrap();
+        assert_eq!(cp.returncode, 0);
+        let cp2 = send_key(&cfg, SFACE, "esc").unwrap();
+        assert_eq!(cp2.returncode, 0);
+        let seen = seen.lock().unwrap();
+        let paste_req = seen
+            .iter()
+            .find(|r| r["method"] == "terminal.paste")
+            .expect("paste request");
+        assert_eq!(paste_req["params"]["text"], "hello native");
+        assert_eq!(paste_req["params"]["submit_key"], "return");
+        let key_req = seen
+            .iter()
+            .find(|r| r["method"] == "surface.send_key")
+            .expect("send_key request");
+        assert_eq!(key_req["params"]["key"], "esc");
+    }
+
+    #[test]
+    fn paste_refuses_draft_or_dialog_before_native_paste() {
+        for (state, expected) in [("draft", "DRAFT_PRESENT"), ("dialog", "DIALOG_OPEN")] {
+            let dir = temp_dir("cmux-bridge-rs-ctl-sock3-");
+            let sock = dir.join("cmux.sock");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let srv = start_sock_server(sock, 2, state, seen.clone());
+            let mut cfg = cfg_for(&dir);
+            cfg.cmux_bin = "/nonexistent/cmux".to_string();
+            cfg.cmux_socket = Some(srv.path.clone());
+            let cp = paste(&cfg, SFACE, "must not land").unwrap();
+            assert_eq!(cp.returncode, 1);
+            assert_eq!(guard_reason(&cp.stderr), Some(expected));
+            let seen = seen.lock().unwrap();
+            assert!(
+                !seen.iter().any(|r| r["method"] == "terminal.paste"),
+                "must not paste over {}: {:?}",
+                state,
+                *seen
+            );
+        }
+    }
+
+    #[test]
+    fn paste_falls_back_to_cli_on_version_mismatch() {
+        let dir = temp_dir("cmux-bridge-rs-ctl-sock2-");
+        let sock = dir.join("cmux.sock");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let srv = start_sock_server(sock, 1, "empty", seen);
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_bin = fake_cmux(&dir, "PONG");
+        cfg.cmux_socket = Some(srv.path.clone());
+        let cp = paste(&cfg, SFACE, "hello fallback").unwrap();
+        assert_eq!(cp.returncode, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("paste_stdin")).unwrap(),
+            "hello fallback"
+        );
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.contains("paste --surface"), "{}", log);
+    }
+
+    #[test]
+    fn read_recent_with_hint_skips_sessions_list() {
+        let env = setup("PONG", "idle", "idle", "empty");
+        write_file(
+            &env.dir.join("transcript.jsonl"),
+            &format!("{}\n{}\n", user_line("hello"), assistant_line("PONG")),
+        );
+        let _ = std::fs::remove_file(env.dir.join("log"));
+        let out = read_recent_with_hint(&env.cfg, SID, Some(&env.live), Some(2));
+        assert!(out.ok);
+        assert!(
+            out.text
+                .starts_with("📋 「chat」 · 💤 等待输入 · 最近 2 条："),
+            "{}",
+            out.text
+        );
+        assert!(out.live.is_some());
+        let log = std::fs::read_to_string(env.dir.join("log")).unwrap_or_default();
+        assert!(
+            !log.contains("sessions"),
+            "hint must skip sessions list: {}",
+            log
+        );
+        assert!(log.contains("rpc surface.input_state"), "{}", log);
     }
 }

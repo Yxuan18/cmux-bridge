@@ -170,7 +170,11 @@ impl ReverseRecords {
             {
                 let lines: Vec<&[u8]> = self.buf.split(|&b| b == b'\n').collect();
                 first_len = lines[0].len();
-                let complete: &[&[u8]] = if self.pos == 0 { &lines[..] } else { &lines[1..] };
+                let complete: &[&[u8]] = if self.pos == 0 {
+                    &lines[..]
+                } else {
+                    &lines[1..]
+                };
                 for ln in complete.iter().rev() {
                     let ln = trim_ascii(ln);
                     if ln.is_empty() {
@@ -251,7 +255,9 @@ pub fn assistant_text(msg: &Value) -> String {
 }
 
 pub fn user_text(entry: &Value) -> String {
-    let Some(msg) = entry.get("message") else { return String::new() };
+    let Some(msg) = entry.get("message") else {
+        return String::new();
+    };
     if !msg.is_object() {
         return String::new();
     }
@@ -271,7 +277,13 @@ fn uuid_str(entry: &Value) -> String {
     match entry.get("uuid") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => if *b { "True".to_string() } else { String::new() },
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_string()
+            } else {
+                String::new()
+            }
+        }
         _ => String::new(),
     }
 }
@@ -360,7 +372,9 @@ pub fn recent_task(path: &str, max_chars: usize) -> String {
         return String::new();
     }
     for entry in ReverseRecords::new(path, CHUNK, RECENT_TASK_MAX_BYTES) {
-        let Some(txt) = user_candidate(&entry) else { continue };
+        let Some(txt) = user_candidate(&entry) else {
+            continue;
+        };
         if txt.starts_with("[Image:") || txt.starts_with("[File:") {
             continue;
         }
@@ -496,7 +510,17 @@ mod tests {
     #[test]
     fn last_final_ignores_tool_use_and_sidechain() {
         let dir = temp_dir("cmux-bridge-rs-tr-");
-        let p = write_rows(&dir, &[user1(), text(), tooluse(), toolresult(), interrupted(), sidechain()]);
+        let p = write_rows(
+            &dir,
+            &[
+                user1(),
+                text(),
+                tooluse(),
+                toolresult(),
+                interrupted(),
+                sidechain(),
+            ],
+        );
         assert_eq!(last_final_text(&p), ("a1".to_string(), "PONG".to_string()));
     }
 
@@ -509,7 +533,10 @@ mod tests {
 
     #[test]
     fn missing_file_is_empty() {
-        assert_eq!(last_final_text("/nonexistent/x.jsonl"), (String::new(), String::new()));
+        assert_eq!(
+            last_final_text("/nonexistent/x.jsonl"),
+            (String::new(), String::new())
+        );
         assert_eq!(size("/nonexistent/x.jsonl"), 0);
         assert_eq!(ReadFromMissingHelper::check(), 0);
     }
@@ -526,7 +553,17 @@ mod tests {
     #[test]
     fn summary_skips_injected_and_tool_results() {
         let dir = temp_dir("cmux-bridge-rs-tr-");
-        let p = write_rows(&dir, &[user1(), text(), toolresult(), interrupted(), hookfeedback(), sidechain()]);
+        let p = write_rows(
+            &dir,
+            &[
+                user1(),
+                text(),
+                toolresult(),
+                interrupted(),
+                hookfeedback(),
+                sidechain(),
+            ],
+        );
         let s = summary(&p, 10, 800);
         assert!(s.contains("你：请仅回复 PONG"));
         assert!(s.contains("Claude：PONG"));
@@ -567,8 +604,14 @@ mod tests {
     #[test]
     fn last_user_text_skips_injected() {
         let dir = temp_dir("cmux-bridge-rs-tr-");
-        let p = write_rows(&dir, &[user1(), text(), toolresult(), interrupted(), hookfeedback()]);
-        assert_eq!(last_user_text(&p), "请仅回复 PONG，不调用任何工具，不修改任何文件。");
+        let p = write_rows(
+            &dir,
+            &[user1(), text(), toolresult(), interrupted(), hookfeedback()],
+        );
+        assert_eq!(
+            last_user_text(&p),
+            "请仅回复 PONG，不调用任何工具，不修改任何文件。"
+        );
     }
 
     #[test]
@@ -595,7 +638,12 @@ mod tests {
             f.write_all(&line_b.as_bytes()[..10]).unwrap();
         }
         let (got, off) = read_from(&ps, base);
-        assert_eq!(got.iter().map(|g| g["uuid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["u1"]);
+        assert_eq!(
+            got.iter()
+                .map(|g| g["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["u1"]
+        );
         assert_eq!(off, base + line_a.len() as u64);
         {
             let mut f = OpenOptions::new().append(true).open(&p).unwrap();
@@ -603,7 +651,12 @@ mod tests {
             f.write_all(b"\n").unwrap();
         }
         let (got2, off2) = read_from(&ps, off);
-        assert_eq!(got2.iter().map(|g| g["uuid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["a1"]);
+        assert_eq!(
+            got2.iter()
+                .map(|g| g["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["a1"]
+        );
         assert_eq!(off2, size(&ps));
         let (got3, off3) = read_from(&ps, off2);
         assert!(got3.is_empty());
@@ -614,23 +667,40 @@ mod tests {
     fn read_from_restarts_after_truncation() {
         let dir = temp_dir("cmux-bridge-rs-tr-");
         let p = dir.join("trunc.jsonl");
-        write_file(&p, &format!("{}\n", serde_json::json!({"type": "user", "uuid": "u1", "pad": "x".repeat(50)})));
+        write_file(
+            &p,
+            &format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "uuid": "u1", "pad": "x".repeat(50)})
+            ),
+        );
         let ps = p.to_string_lossy().into_owned();
         let (_, off) = read_from(&ps, 0);
         assert_eq!(off, size(&ps));
-        write_file(&p, &format!("{}\n", serde_json::json!({"type": "user", "uuid": "u2"})));
+        write_file(
+            &p,
+            &format!("{}\n", serde_json::json!({"type": "user", "uuid": "u2"})),
+        );
         let (got, _) = read_from(&ps, off);
-        assert_eq!(got.iter().map(|g| g["uuid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["u2"]);
+        assert_eq!(
+            got.iter()
+                .map(|g| g["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["u2"]
+        );
     }
 
     #[test]
     fn reverse_scan_carries_lines_larger_than_chunk() {
         let dir = temp_dir("cmux-bridge-rs-tr-");
-        let p = write_rows(&dir, &[
-            json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}),
-            json!({"type": "assistant", "uuid": "big", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "x".repeat(5000)}]}}),
-            json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": "bye"}}),
-        ]);
+        let p = write_rows(
+            &dir,
+            &[
+                json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}),
+                json!({"type": "assistant", "uuid": "big", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "x".repeat(5000)}]}}),
+                json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": "bye"}}),
+            ],
+        );
         let got: Vec<String> = iter_records_reverse(&p, 37, MAX_TAIL_BYTES)
             .map(|g| g["uuid"].as_str().unwrap_or("").to_string())
             .collect();
@@ -647,7 +717,10 @@ mod tests {
         write_file(&p, "");
         let ps = p.to_string_lossy().into_owned();
         assert_eq!(iter_records_reverse(&ps, CHUNK, MAX_TAIL_BYTES).count(), 0);
-        assert_eq!(iter_records_reverse("/nonexistent/x.jsonl", CHUNK, MAX_TAIL_BYTES).count(), 0);
+        assert_eq!(
+            iter_records_reverse("/nonexistent/x.jsonl", CHUNK, MAX_TAIL_BYTES).count(),
+            0
+        );
     }
 
     #[test]

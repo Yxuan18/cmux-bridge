@@ -6,7 +6,7 @@ import queue
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import config, discovery, events, messages, state, transcript
 from .discovery import LiveSession
@@ -23,6 +23,15 @@ class Outcome:
     code: str
     text: str
     stop_reason: str = "end_turn"
+    live: LiveSession | None = None
+
+
+def _with_live(out: Outcome, live: LiveSession | None) -> Outcome:
+    """Attach the resolved LiveSession to an Outcome so callers (reply tag,
+    /read hint refresh) do not need a second discovery.lookup."""
+    if live is None or out.live is not None:
+        return out
+    return replace(out, live=live)
 
 
 def _paste(surface_id: str, text: str) -> subprocess.CompletedProcess:
@@ -98,7 +107,7 @@ def submit(
             live = discovery.find_live(session_id)
         except discovery.CmuxError:
             live = None
-        return Outcome(False, "BUSY", messages.busy_lock(live.name if live else ""))
+        return Outcome(False, "BUSY", messages.busy_lock(live.name if live else ""), live=live)
     try:
         return _submit_locked(session_id, text, cancel_event, hint)
     except subprocess.TimeoutExpired:
@@ -125,23 +134,23 @@ def _submit_locked(
     live, ist = lk.live, lk.ist
     if ist is None:
         # input_state unreadable (timeout / bad JSON); never guess.
-        return Outcome(False, "STATE_UNKNOWN", messages.state_unknown(live.name))
+        return _with_live(Outcome(False, "STATE_UNKNOWN", messages.state_unknown(live.name)), live)
 
     st = ist.get("state")
     lc = ist.get("lifecycle")
     if st == "dialog" or lc == "needsInput":
-        return Outcome(False, "DIALOG_OPEN", messages.dialog_open(live.name))
+        return _with_live(Outcome(False, "DIALOG_OPEN", messages.dialog_open(live.name)), live)
     if st == "draft":
-        return Outcome(False, "DRAFT_PRESENT", messages.draft_present(live.name))
+        return _with_live(Outcome(False, "DRAFT_PRESENT", messages.draft_present(live.name)), live)
     if st != "empty":
         # Plain shells and unrecognised screens report state=unknown.
-        return Outcome(False, "STATE_UNKNOWN", messages.state_unknown(live.name))
+        return _with_live(Outcome(False, "STATE_UNKNOWN", messages.state_unknown(live.name)), live)
     if lc == "running" and live.hook_lifecycle == "running":
-        return Outcome(False, "BUSY", messages.busy_running(live.name))
+        return _with_live(Outcome(False, "BUSY", messages.busy_running(live.name)), live)
 
     h = state.prompt_hash(session_id, text)
     if state.is_duplicate(h):
-        return Outcome(False, "DUPLICATE", messages.duplicate())
+        return _with_live(Outcome(False, "DUPLICATE", messages.duplicate(config.DEDUP_WINDOW)), live)
 
     baseline = transcript.size(live.transcript_path)
     stream = _open_stream()
@@ -153,13 +162,13 @@ def _submit_locked(
             log_event("submit_paste_failed", session=session_id[:8], rc=cp.returncode)
             gr = _guard_reason(detail)
             if gr == "DRAFT_PRESENT":
-                return Outcome(False, gr, messages.draft_present(live.name))
+                return _with_live(Outcome(False, gr, messages.draft_present(live.name)), live)
             if gr == "DIALOG_OPEN":
-                return Outcome(False, gr, messages.dialog_open(live.name))
-            return Outcome(False, "CMD_FAILED", messages.cmd_failed(detail))
+                return _with_live(Outcome(False, gr, messages.dialog_open(live.name)), live)
+            return _with_live(Outcome(False, "CMD_FAILED", messages.cmd_failed(detail)), live)
         state.remember(h)
         log_event("submit_pasted", session=session_id[:8], surface=live.surface_id, chars=len(text))
-        return _wait_turn(live, baseline, ist, stream, cancel_event, text)
+        return _with_live(_wait_turn(live, baseline, ist, stream, cancel_event, text), live)
     finally:
         if stream is not None:
             stream.__exit__(None, None, None)
@@ -258,9 +267,9 @@ def _wait_turn(
             if cancel_event is not None and cancel_event.is_set():
                 return Outcome(False, "CANCELLED", messages.cancelled(live.name), "cancelled")
             if now >= deadline:
-                return Outcome(False, "TIMEOUT", messages.timeout(live.name))
+                return Outcome(False, "TIMEOUT", messages.timeout(live.name, config.TURN_TIMEOUT))
             if not acked and now >= ack_deadline:
-                return Outcome(False, "NO_ACK", messages.no_ack(live.name))
+                return Outcome(False, "NO_ACK", messages.no_ack(live.name, config.ACK_TIMEOUT))
             wait = deadline - now
             if not acked:
                 wait = min(wait, max(0.0, ack_deadline - now))
@@ -357,21 +366,25 @@ def cancel(session_id: str) -> Outcome:
     return Outcome(True, "OK", messages.cancelled(live.name))
 
 
-def read_recent(session_id: str, n: int | None = None) -> Outcome:
+def read_recent(
+    session_id: str,
+    n: int | None = None,
+    hint: LiveSession | None = None,
+) -> Outcome:
     try:
-        lk = discovery.lookup(session_id, with_state=False)
+        lk = discovery.lookup(session_id, hint=hint, with_state=True)
     except discovery.CmuxError:
         return Outcome(False, "CMUX_SOCKET_DOWN", messages.cmux_down())
     if lk.live is None:
         return Outcome(False, "SESSION_GONE", messages.session_gone(""))
     live = lk.live
     if not live.transcript_path:
-        return Outcome(False, "STATE_UNKNOWN", messages.read_no_path(live.name))
+        return Outcome(False, "STATE_UNKNOWN", messages.read_no_path(live.name), live=live)
     requested = n or config.READ_DEFAULT
     shown, txt = transcript.summary_with_count(live.transcript_path, requested)
     if not shown or txt == transcript.EMPTY_SUMMARY:
-        return Outcome(True, "OK", messages.read_empty(live.name))
-    out = messages.read_header(live.name, shown) + "\n" + txt
+        return Outcome(True, "OK", messages.read_empty(live.name, live.state), live=live)
+    out = messages.read_header(live.name, shown, live.state) + "\n" + txt
     if shown >= requested and requested <= config.READ_DEFAULT:
         out += "\n\n" + messages.read_more_hint()
-    return Outcome(True, "OK", out)
+    return Outcome(True, "OK", out, live=live)

@@ -124,6 +124,13 @@ class OptionalCapabilityTests(unittest.TestCase):
         self.assertIn('CMUX_BRIDGE_SPAWN_CWD = "', text)
         self.assertIn("# optional capabilities enabled: lang", text)
 
+    def test_config_registers_reload_command(self):
+        _, _, data = self._build()
+        commands = {c["name"]: c for c in data.get("commands", [])}
+        self.assertIn("read", commands)
+        self.assertIn("reload", commands)
+        self.assertEqual(commands["reload"]["prompt"], "/reload {{args}}")
+
     def test_check_wired_reports_optional_capabilities(self):
         text, _, _ = self._build(["whoami"])
         self.cfg.write_text(text, encoding="utf-8")

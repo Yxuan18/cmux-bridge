@@ -16,7 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn now_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 pub fn ensure_state_dir(cfg: &Config) -> io::Result<PathBuf> {
@@ -103,12 +106,15 @@ fn log_event_inner(cfg: &Config, event: &str, fields: Value) -> io::Result<()> {
             map.insert(k, v);
         }
     }
-    let line = serde_json::to_string(&Value::Object(map))
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let line = serde_json::to_string(&Value::Object(map)).map_err(io::Error::other)?;
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = d.join("bridge.log");
     let created = !path.exists();
-    let mut f = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)?;
     f.write_all(line.as_bytes())?;
     f.write_all(b"\n")?;
     if created {
@@ -140,13 +146,24 @@ pub struct CmdOutput {
 }
 
 /// Run argv with shell=false. Caller handles RunError::Timeout / RunError::Io.
-pub fn run(argv: &[String], timeout: Option<f64>, input_text: Option<&str>) -> Result<CmdOutput, RunError> {
+pub fn run(
+    argv: &[String],
+    timeout: Option<f64>,
+    input_text: Option<&str>,
+) -> Result<CmdOutput, RunError> {
     if argv.is_empty() {
-        return Err(RunError::Io(io::Error::new(io::ErrorKind::InvalidInput, "empty argv")));
+        return Err(RunError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty argv",
+        )));
     }
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    cmd.stdin(if input_text.is_some() { Stdio::piped() } else { Stdio::null() });
+    cmd.stdin(if input_text.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(RunError::Io)?;
@@ -176,12 +193,12 @@ pub fn run(argv: &[String], timeout: Option<f64>, input_text: Option<&str>) -> R
                 Err(RunError::Timeout(t))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(RunError::Io(io::Error::new(io::ErrorKind::Other, "waiter thread died")))
+                Err(RunError::Io(io::Error::other("waiter thread died")))
             }
         },
         None => match rx.recv() {
             Ok(r) => Ok(r),
-            Err(_) => Err(RunError::Io(io::Error::new(io::ErrorKind::Other, "waiter thread died"))),
+            Err(_) => Err(RunError::Io(io::Error::other("waiter thread died"))),
         },
     };
     if let Some(w) = writer {

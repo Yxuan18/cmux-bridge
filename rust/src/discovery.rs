@@ -9,6 +9,9 @@
 use crate::config::Config;
 use crate::util::{local_iso, now_secs, py_float_str, run, RunError};
 use serde_json::Value;
+
+#[path = "cmux_socket.rs"]
+pub mod cmux_socket;
 use std::collections::HashSet;
 use std::path::Path;
 use std::thread;
@@ -97,7 +100,11 @@ pub struct Lookup {
 
 impl Lookup {
     fn gone() -> Lookup {
-        Lookup { live: None, ist: None, status: "gone" }
+        Lookup {
+            live: None,
+            ist: None,
+            status: "gone",
+        }
     }
 }
 
@@ -135,7 +142,11 @@ fn cmux_json(cfg: &Config, args: &[&str], timeout: Option<f64>) -> Result<Value,
         Err(RunError::Io(e)) => return Err(CmuxError(format!("cmux {}: {}", args[0], e))),
     };
     if cp.returncode != 0 {
-        let combined = if !cp.stderr.is_empty() { cp.stderr.as_str() } else { cp.stdout.as_str() };
+        let combined = if !cp.stderr.is_empty() {
+            cp.stderr.as_str()
+        } else {
+            cp.stdout.as_str()
+        };
         let trimmed = combined.trim();
         let first = trimmed.lines().next().unwrap_or("");
         return Err(CmuxError(format!(
@@ -143,7 +154,11 @@ fn cmux_json(cfg: &Config, args: &[&str], timeout: Option<f64>) -> Result<Value,
             args[0], cp.returncode, first
         )));
     }
-    let src = if cp.stdout.is_empty() { "null" } else { cp.stdout.as_str() };
+    let src = if cp.stdout.is_empty() {
+        "null"
+    } else {
+        cp.stdout.as_str()
+    };
     serde_json::from_str::<Value>(src)
         .map_err(|e| CmuxError(format!("cmux {}: invalid JSON: {}", args[0], e)))
 }
@@ -170,7 +185,74 @@ pub fn comm_is_claude(comm: &str) -> bool {
     base.starts_with("claude")
 }
 
+/// Native macOS process command path, matching `ps -o comm=` (which reports
+/// the path the process was invoked as, e.g. `/Users/xuan/.local/bin/claude`,
+/// not the resolved version binary). `KERN_PROCARGS2` returns argc followed
+/// by the executable path and argv strings. Returns None on failure so the
+/// caller can fall back to `ps`.
+#[cfg(target_os = "macos")]
+fn native_process_comm(pid: i64) -> Option<String> {
+    if pid <= 0 || pid > i32::MAX as i64 {
+        return None;
+    }
+    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: libc::size_t = 0;
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size < 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size < 4 {
+        return None;
+    }
+    let data = &buf[..size as usize];
+    let argc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let rest = &data[4..];
+    let end = rest.iter().position(|&b| b == 0)?;
+    let s = String::from_utf8_lossy(&rest[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_process_comm(_pid: i64) -> Option<String> {
+    None
+}
+
 pub fn process_comm(pid: i64) -> String {
+    if pid <= 0 || pid > i32::MAX as i64 {
+        return String::new();
+    }
+    if let Some(comm) = native_process_comm(pid) {
+        return comm;
+    }
+    // Fallback: ps (also covers processes we lack native permission to inspect
+    // and non-macOS builds).
     let argv = vec![
         "ps".to_string(),
         "-o".to_string(),
@@ -207,7 +289,7 @@ where
         return items.into_iter().map(f).collect();
     }
     let workers = max_workers.min(n);
-    let chunk_size = (n + workers - 1) / workers;
+    let chunk_size = n.div_ceil(workers);
     let mut chunks: Vec<Vec<T>> = Vec::new();
     let mut it = items.into_iter();
     loop {
@@ -285,13 +367,37 @@ pub fn input_state_detail(cfg: &Config, surface_id: &str) -> (Option<Value>, &'s
     if !valid_uuid(surface_id) {
         return (None, "error");
     }
+    // Prefer the native v2 socket (no subprocess). Any transport/protocol or
+    // unexpected server error falls through to the CLI path below; a clean
+    // not_found is definitive.
+    match cmux_socket::input_state(cfg, surface_id) {
+        Ok(data) => {
+            if data.is_object()
+                && data.get("state").is_some()
+                && data.get("surface_id").and_then(Value::as_str) == Some(surface_id)
+            {
+                return (Some(data), "ok");
+            }
+            // Unexpected payload: fall back to the CLI and re-validate there.
+        }
+        Err(cmux_socket::SocketError::Server { ref code, .. }) if code == "not_found" => {
+            return (None, "not_found");
+        }
+        Err(_) => {
+            // fall back to CLI below
+        }
+    }
     let payload = serde_json::json!({"surface_id": surface_id}).to_string();
     let data = match cmux_json(cfg, &["rpc", "surface.input_state", &payload], None) {
         Ok(d) => d,
         Err(e) => {
             return (
                 None,
-                if e.0.contains("not_found") { "not_found" } else { "error" },
+                if e.0.contains("not_found") {
+                    "not_found"
+                } else {
+                    "error"
+                },
             )
         }
     };
@@ -427,7 +533,9 @@ pub fn list_live_sessions(cfg: &Config, with_state: bool) -> Result<Vec<LiveSess
         if !valid_uuid(&session_id) || !valid_uuid(&surface_id) {
             continue;
         }
-        let Some(pid) = rec.get("pid").and_then(Value::as_i64) else { continue };
+        let Some(pid) = rec.get("pid").and_then(Value::as_i64) else {
+            continue;
+        };
         if !pid_alive(pid) {
             continue;
         }
@@ -436,7 +544,10 @@ pub fn list_live_sessions(cfg: &Config, with_state: bool) -> Result<Vec<LiveSess
     if cands.is_empty() {
         return Ok(Vec::new());
     }
-    let pids: Vec<i64> = cands.iter().filter_map(|r| r.get("pid").and_then(Value::as_i64)).collect();
+    let pids: Vec<i64> = cands
+        .iter()
+        .filter_map(|r| r.get("pid").and_then(Value::as_i64))
+        .collect();
     let claude = claude_pids(&pids);
     cands.retain(|r| {
         r.get("pid")
@@ -477,11 +588,17 @@ fn resolve_spawn_cwd(cfg: &Config, params_cwd: &str) -> Result<String, CmuxError
     }
     let p = Path::new(&raw);
     if !p.is_absolute() {
-        return Err(CmuxError(format!("new session: cwd must be absolute: {}", raw)));
+        return Err(CmuxError(format!(
+            "new session: cwd must be absolute: {}",
+            raw
+        )));
     }
     match std::fs::metadata(p) {
         Ok(m) if m.is_dir() => Ok(raw),
-        _ => Err(CmuxError(format!("new session: cwd is not a directory: {}", raw))),
+        _ => Err(CmuxError(format!(
+            "new session: cwd is not a directory: {}",
+            raw
+        ))),
     }
 }
 
@@ -514,7 +631,11 @@ pub fn spawn_session(cfg: &Config, params_cwd: &str) -> Result<LiveSession, Cmux
         Err(RunError::Io(e)) => return Err(CmuxError(format!("cmux new-workspace: {}", e))),
     };
     if cp.returncode != 0 {
-        let combined = if !cp.stderr.is_empty() { cp.stderr.as_str() } else { cp.stdout.as_str() };
+        let combined = if !cp.stderr.is_empty() {
+            cp.stderr.as_str()
+        } else {
+            cp.stdout.as_str()
+        };
         let first = combined.trim().lines().next().unwrap_or("");
         return Err(CmuxError(format!(
             "cmux new-workspace rc={}: {}",
@@ -528,8 +649,10 @@ pub fn spawn_session(cfg: &Config, params_cwd: &str) -> Result<LiveSession, Cmux
     loop {
         match list_live_sessions(cfg, true) {
             Ok(live) => {
-                let mut new: Vec<LiveSession> =
-                    live.into_iter().filter(|s| !before.contains(&s.session_id)).collect();
+                let mut new: Vec<LiveSession> = live
+                    .into_iter()
+                    .filter(|s| !before.contains(&s.session_id))
+                    .collect();
                 if let Some(pos) = new.iter().position(|s| s.cwd == cwd) {
                     found = Some(new.swap_remove(pos));
                 } else if !new.is_empty() {
@@ -571,11 +694,19 @@ fn revalidate(cfg: &Config, live: &LiveSession) -> Option<Lookup> {
         return None;
     }
     if st != "ok" {
-        return Some(Lookup { live: Some(live.clone()), ist: None, status: "error" });
+        return Some(Lookup {
+            live: Some(live.clone()),
+            ist: None,
+            status: "error",
+        });
     }
     let mut fresh = live.clone();
     fresh.state = compute_state(&live.hook_lifecycle, ist.as_ref()).to_string();
-    Some(Lookup { live: Some(fresh), ist, status: "ok" })
+    Some(Lookup {
+        live: Some(fresh),
+        ist,
+        status: "ok",
+    })
 }
 
 /// Find one live session by id: one `sessions list`, one `ps`, one RPC.
@@ -624,7 +755,11 @@ pub fn lookup(
         return Ok(Lookup::gone());
     }
     if !with_state {
-        return Ok(Lookup { live: Some(record_to_live(rec, None)), ist: None, status: "ok" });
+        return Ok(Lookup {
+            live: Some(record_to_live(rec, None)),
+            ist: None,
+            status: "ok",
+        });
     }
     let surface_id = str_field(rec, "surface_id");
     let (ist, st) = input_state_detail(cfg, &surface_id);
@@ -772,7 +907,10 @@ exit 0
             "updated_at_unix": 1798350000.0, "transcript_path": "/tmp/t.jsonl"
         }]});
         write_file(&dir.join("sessions.json"), &sessions.to_string());
-        write_file(&dir.join(format!("state_{}.json", SFACE)), &json!({"surface_id": SFACE, "state": "empty", "lifecycle": "idle"}).to_string());
+        write_file(
+            &dir.join(format!("state_{}.json", SFACE)),
+            &json!({"surface_id": SFACE, "state": "empty", "lifecycle": "idle"}).to_string(),
+        );
 
         let lk = lookup(&cfg, SID, None, true).unwrap();
         let live = lk.live.expect("live");
@@ -813,5 +951,172 @@ exit 0
         let lk = lookup(&cfg, "bad", None, true).unwrap();
         assert!(lk.live.is_none());
         assert_eq!(lk.status, "gone");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_process_comm_matches_ps_for_self() {
+        let pid = std::process::id() as i64;
+        let native = native_process_comm(pid).expect("native KERN_PROCARGS2");
+        let argv = vec![
+            "ps".to_string(),
+            "-o".to_string(),
+            "comm=".to_string(),
+            "-p".to_string(),
+            pid.to_string(),
+        ];
+        let cp = run(&argv, Some(5.0), None).unwrap();
+        assert_eq!(native, cp.stdout.trim());
+        assert!(!native.is_empty());
+    }
+
+    struct FakeSock {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        sock: std::path::PathBuf,
+    }
+
+    impl Drop for FakeSock {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.sock);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn fake_socket_server(
+        sock: &std::path::Path,
+        caps_version: i64,
+        state: &'static str,
+    ) -> FakeSock {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let h = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            let mut rdr = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if rdr.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let req: Value =
+                                serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                            let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let resp = if method == "system.capabilities" {
+                                json!({"id": id, "ok": true, "result": {
+                                    "version": caps_version,
+                                    "methods": ["surface.input_state", "terminal.paste", "surface.send_key"]
+                                }})
+                            } else {
+                                json!({"id": id, "ok": true, "result": {
+                                    "surface_id": SFACE, "state": state, "lifecycle": "idle", "agent": true
+                                }})
+                            };
+                            let _ = stream.write_all(resp.to_string().as_bytes());
+                            let _ = stream.write_all(b"\n");
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        FakeSock {
+            stop,
+            handle: Some(h),
+            sock: sock.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn input_state_prefers_native_socket_without_cli() {
+        let dir = temp_dir("cmux-bridge-rs-disc3-");
+        let sock = dir.join("cmux.sock");
+        let srv = fake_socket_server(&sock, 2, "empty");
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_bin = fake_cmux(&dir); // no state file: CLI would answer not_found
+        cfg.cmux_socket = Some(srv.sock.clone());
+        let (ist, st) = input_state_detail(&cfg, SFACE);
+        assert_eq!(st, "ok");
+        assert_eq!(ist.unwrap()["state"], "empty");
+    }
+
+    #[test]
+    fn input_state_falls_back_to_cli_on_version_mismatch() {
+        let dir = temp_dir("cmux-bridge-rs-disc4-");
+        let sock = dir.join("cmux.sock");
+        let srv = fake_socket_server(&sock, 1, "empty");
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_bin = fake_cmux(&dir);
+        cfg.cmux_socket = Some(srv.sock.clone());
+        write_file(
+            &dir.join(format!("state_{}.json", SFACE)),
+            &json!({"surface_id": SFACE, "state": "draft", "lifecycle": "idle"}).to_string(),
+        );
+        let (ist, st) = input_state_detail(&cfg, SFACE);
+        assert_eq!(st, "ok");
+        assert_eq!(ist.unwrap()["state"], "draft");
+    }
+
+    #[test]
+    fn input_state_native_not_found_is_gone_without_cli() {
+        let dir = temp_dir("cmux-bridge-rs-disc5-");
+        let sock = dir.join("cmux.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let h = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut rdr = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if rdr.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                        let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let resp = if method == "system.capabilities" {
+                            json!({"id": id, "ok": true, "result": {
+                                "version": 2,
+                                "methods": ["surface.input_state", "terminal.paste", "surface.send_key"]
+                            }})
+                        } else {
+                            json!({"id": id, "ok": false, "error": {"code": "not_found", "message": "gone"}})
+                        };
+                        let _ = stream.write_all(resp.to_string().as_bytes());
+                        let _ = stream.write_all(b"\n");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_bin = fake_cmux(&dir);
+        cfg.cmux_socket = Some(sock.clone());
+        let (ist, st) = input_state_detail(&cfg, SFACE);
+        assert_eq!(st, "not_found");
+        assert!(ist.is_none());
+        debug_assert!(lookup(&cfg, "bad", None, true).unwrap().live.is_none());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        let _ = h.join();
     }
 }

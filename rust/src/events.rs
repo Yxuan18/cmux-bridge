@@ -1,11 +1,14 @@
 //! Blocking subscriptions: the `cmux events` stream and a transcript file watch.
 
 use crate::config::Config;
+use crate::discovery::cmux_socket;
 use crate::util::{run, RunError};
 use serde_json::Value;
 use std::ffi::CString;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -28,29 +31,88 @@ pub fn next_gen() -> u64 {
 }
 
 pub fn snapshot_latest_seq(cfg: &Config) -> Result<Option<i64>, RunError> {
-    let argv = vec![cfg.cmux_bin.clone(), "events".to_string(), "--snapshot".to_string()];
+    let argv = vec![
+        cfg.cmux_bin.clone(),
+        "events".to_string(),
+        "--snapshot".to_string(),
+    ];
     let cp = run(&argv, Some(cfg.cs_timeout), None)?;
     if cp.returncode != 0 {
         return Ok(None);
     }
     let d: Value = {
-        let src = if cp.stdout.is_empty() { "null" } else { cp.stdout.as_str() };
+        let src = if cp.stdout.is_empty() {
+            "null"
+        } else {
+            cp.stdout.as_str()
+        };
         match serde_json::from_str(src) {
             Ok(v) => v,
             Err(_) => return Ok(None),
         }
     };
-    Ok(d.get("resume").and_then(|r| r.get("latest_seq")).and_then(Value::as_i64))
+    Ok(d.get("resume")
+        .and_then(|r| r.get("latest_seq"))
+        .and_then(Value::as_i64))
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    input: R,
+    gen: u64,
+    tx: Sender<Wake>,
+    ack: Arc<Mutex<Option<Value>>>,
+    ack_ready: Arc<(Mutex<bool>, Condvar)>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let rdr = BufReader::new(input);
+        for line in rdr.lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if !ev.is_object() {
+                continue;
+            }
+            match ev.get("type").and_then(Value::as_str) {
+                Some("ack") => {
+                    *ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev);
+                    let (l, cv) = &*ack_ready;
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
+                Some("event") => {
+                    let _ = tx.send(Wake::Event { gen, ev });
+                }
+                // heartbeats and unknown frames are intentionally ignored.
+                _ => {}
+            }
+        }
+        {
+            // unblock a waiter even if the stream never acks
+            let (l, cv) = &*ack_ready;
+            *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let _ = tx.send(Wake::StreamClosed { gen }); // EOF sentinel: stream closed
+    })
 }
 
 /// `cmux events` read line by line in a thread.
 ///
 /// after_seq=None subscribes from "now": the server's ack frame (first frame,
-/// ~15 ms) carries `resume.next_seq`; wait_ack() blocks until it is parsed.
-/// after_seq=<n> replays retained events after n first (fallback path).
+/// ~15 ms; ~1 ms natively) carries `resume.next_seq`; wait_ack() blocks until
+/// it is parsed. after_seq=<n> replays retained events after n first.
+///
+/// Native v2 socket first (no process spawn); any failure falls back to the
+/// `cmux events` CLI, preserving the old behavior/version compatibility.
 pub struct EventStream {
     pub gen: u64,
     child: Option<Child>,
+    shutdown: Option<UnixStream>,
     reader: Option<JoinHandle<()>>,
     ack: Arc<Mutex<Option<Value>>>,
     ack_ready: Arc<(Mutex<bool>, Condvar)>,
@@ -64,6 +126,20 @@ impl EventStream {
         gen: u64,
         tx: Sender<Wake>,
     ) -> std::io::Result<EventStream> {
+        if let Ok(native) = cmux_socket::open_events(cfg, after_seq) {
+            let ack = Arc::new(Mutex::new(Some(native.ack)));
+            let ack_ready = Arc::new((Mutex::new(true), Condvar::new()));
+            let reader = spawn_reader(native.reader, gen, tx, ack.clone(), ack_ready.clone());
+            return Ok(EventStream {
+                gen,
+                child: None,
+                shutdown: Some(native.shutdown),
+                reader: Some(reader),
+                ack,
+                ack_ready,
+                exited: false,
+            });
+        }
         let mut argv: Vec<String> = vec![cfg.cmux_bin.clone(), "events".to_string()];
         if let Some(seq) = after_seq {
             argv.push("--after".to_string());
@@ -72,47 +148,23 @@ impl EventStream {
         argv.push("--no-heartbeat".to_string());
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let ack = Arc::new(Mutex::new(None));
         let ack_ready = Arc::new((Mutex::new(false), Condvar::new()));
-        let ack_c = ack.clone();
-        let ready_c = ack_ready.clone();
-        let reader = thread::spawn(move || {
-            let rdr = BufReader::new(stdout);
-            for line in rdr.lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
-                if !ev.is_object() {
-                    continue;
-                }
-                match ev.get("type").and_then(Value::as_str) {
-                    Some("ack") => {
-                        *ack_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev);
-                        let (l, cv) = &*ready_c;
-                        *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                        cv.notify_all();
-                    }
-                    Some("event") => {
-                        let _ = tx.send(Wake::Event { gen, ev });
-                    }
-                    _ => {}
-                }
-            }
-            {
-                // unblock a waiter even if the stream never acks
-                let (l, cv) = &*ready_c;
-                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                cv.notify_all();
-            }
-            let _ = tx.send(Wake::StreamClosed { gen }); // EOF sentinel: stream closed
-        });
-        Ok(EventStream { gen, child: Some(child), reader: Some(reader), ack, ack_ready, exited: false })
+        let reader = spawn_reader(stdout, gen, tx, ack.clone(), ack_ready.clone());
+        Ok(EventStream {
+            gen,
+            child: Some(child),
+            shutdown: None,
+            reader: Some(reader),
+            ack,
+            ack_ready,
+            exited: false,
+        })
     }
 
     /// True when the subscription ack was received (next_seq is available).
@@ -125,7 +177,9 @@ impl EventStream {
             if now >= deadline {
                 break;
             }
-            let (g, res) = cv.wait_timeout(ready, deadline - now).unwrap_or_else(|e| e.into_inner());
+            let (g, res) = cv
+                .wait_timeout(ready, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
             ready = g;
             if res.timed_out() {
                 break;
@@ -148,6 +202,9 @@ impl EventStream {
             return;
         }
         self.exited = true;
+        if let Some(s) = self.shutdown.take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
             unsafe {
@@ -231,12 +288,20 @@ impl FileWatch {
             evs[0].ident = file_raw as libc::uintptr_t;
             evs[0].filter = libc::EVFILT_VNODE;
             evs[0].flags = libc::EV_ADD | libc::EV_CLEAR;
-            evs[0].fflags = libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_DELETE;
+            evs[0].fflags =
+                libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_DELETE;
             evs[1].ident = stop_r_raw as libc::uintptr_t;
             evs[1].filter = libc::EVFILT_READ;
             evs[1].flags = libc::EV_ADD | libc::EV_CLEAR;
             evs[1].fflags = 0;
-            let r = libc::kevent(kq_raw, evs.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null());
+            let r = libc::kevent(
+                kq_raw,
+                evs.as_ptr(),
+                2,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
             if r < 0 {
                 return None;
             }
@@ -245,7 +310,14 @@ impl FileWatch {
             let mut evs: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
             loop {
                 let n = unsafe {
-                    libc::kevent(kq_raw, std::ptr::null(), 0, evs.as_mut_ptr(), 4, std::ptr::null())
+                    libc::kevent(
+                        kq_raw,
+                        std::ptr::null(),
+                        0,
+                        evs.as_mut_ptr(),
+                        4,
+                        std::ptr::null(),
+                    )
                 };
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
@@ -254,8 +326,7 @@ impl FileWatch {
                     }
                     return;
                 }
-                for i in 0..n as usize {
-                    let ev = &evs[i];
+                for ev in evs.iter().take(n as usize) {
                     if ev.ident as i32 == stop_r_raw {
                         return;
                     }
@@ -350,11 +421,11 @@ pub fn wait_file_change(path: &str, timeout: f64) -> bool {
 mod tests {
     use super::*;
     use crate::testutil::{cfg_for, temp_dir, write_file};
-    use std::io::Write;
     use serde_json::json;
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::mpsc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::sync::Arc;
 
     fn fake_events_script(dir: &std::path::Path, ack: bool, events_json: &str) -> String {
@@ -401,7 +472,11 @@ mod tests {
     fn event_frames_are_forwarded_and_eof_closes() {
         let dir = temp_dir("cmux-bridge-rs-ev-");
         let mut cfg = cfg_for(&dir);
-        cfg.cmux_bin = fake_events_script(&dir, true, r#"{"type":"event","name":"agent.hook.Stop","surface_id":"S"}"#);
+        cfg.cmux_bin = fake_events_script(
+            &dir,
+            true,
+            r#"{"type":"event","name":"agent.hook.Stop","surface_id":"S"}"#,
+        );
         let (tx, rx) = mpsc::channel();
         let gen = next_gen();
         let mut s = EventStream::open(&cfg, None, gen, tx).unwrap();
@@ -426,7 +501,10 @@ mod tests {
     fn snapshot_latest_seq_parses() {
         let dir = temp_dir("cmux-bridge-rs-ev-");
         let script = dir.join("cmux");
-        write_file(&script, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ack\",\"resume\":{\"latest_seq\":57}}'\n");
+        write_file(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ack\",\"resume\":{\"latest_seq\":57}}'\n",
+        );
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = cfg_for(&dir);
         cfg.cmux_bin = script.to_string_lossy().into_owned();
@@ -479,5 +557,107 @@ mod tests {
         let t0 = Instant::now();
         assert!(!wait_file_change("/nonexistent/cmux-bridge-x.jsonl", 0.1));
         assert!(t0.elapsed() >= Duration::from_millis(80));
+    }
+
+    struct NativeSock {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for NativeSock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.path);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn native_events_server(sock: std::path::PathBuf) -> NativeSock {
+        use std::io::{BufRead, BufReader};
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        thread::spawn(move || {
+                            let mut rdr = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if rdr.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let req: Value =
+                                serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                            let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            if method == "system.capabilities" {
+                                let cap = json!({
+                                    "version": 2,
+                                    "methods": ["surface.input_state", "terminal.paste", "surface.send_key"]
+                                });
+                                let resp = json!({"id": id, "ok": true, "result": cap});
+                                let _ = stream.write_all(resp.to_string().as_bytes());
+                                let _ = stream.write_all(b"\n");
+                                let _ = stream.flush();
+                            } else {
+                                let ack = json!({"type": "ack", "resume": {"next_seq": 55}});
+                                let ev = json!({"type": "event", "name": "agent.hook.Stop", "surface_id": "S"});
+                                let _ = stream.write_all(ack.to_string().as_bytes());
+                                let _ = stream.write_all(b"\n");
+                                let _ = stream.write_all(ev.to_string().as_bytes());
+                                let _ = stream.write_all(b"\n");
+                                let _ = stream.flush();
+                                // Keep the connection open until the client shuts it down.
+                                let mut sink = [0u8; 64];
+                                let _ = rdr.read(&mut sink);
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        NativeSock {
+            stop,
+            handle: Some(handle),
+            path: sock,
+        }
+    }
+
+    #[test]
+    fn native_events_stream_ack_event_and_exit() {
+        let dir = temp_dir("cmux-bridge-rs-ev-native-");
+        let sock = dir.join("cmux.sock");
+        let srv = native_events_server(sock);
+        let mut cfg = cfg_for(&dir);
+        cfg.cmux_socket = Some(srv.path.clone());
+        cfg.cmux_bin = "/nonexistent/cmux".to_string();
+        let (tx, rx) = mpsc::channel();
+        let gen = next_gen();
+        let mut s = EventStream::open(&cfg, None, gen, tx).unwrap();
+        assert!(s.wait_ack(Duration::from_secs(2)));
+        assert_eq!(s.next_seq(), Some(55));
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match first {
+            Wake::Event { gen: g, ev } => {
+                assert_eq!(g, gen);
+                assert_eq!(ev["name"], "agent.hook.Stop");
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        let t0 = Instant::now();
+        s.exit();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "native exit should unblock reader"
+        );
     }
 }

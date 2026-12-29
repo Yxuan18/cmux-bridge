@@ -18,6 +18,23 @@ def _q(name: str) -> str:
     return f"「{name}」" if name else "会话"
 
 
+def _fmt_duration(seconds: float) -> str:
+    s = float(seconds)
+    if s >= 60.0 and abs(s % 60.0) < 1e-9:
+        return f"{int(s // 60)} 分钟"
+    if s >= 60.0:
+        m = f"{s / 60.0:.1f}".rstrip("0").rstrip(".")
+        return f"{m} 分钟"
+    return f"{s:g} 秒"
+
+
+def reply_tag(name: str, state: str = "") -> str:
+    """One-line session identity appended to a reply when the session changed."""
+    if state:
+        return f"— {_q(name)} · {state_label(state)}"
+    return f"— {_q(name)}"
+
+
 # ---- first contact / not bound to a session --------------------------------
 
 def onboarding(sessions: list[tuple[str, str]] | None, error: str = "") -> str:
@@ -39,12 +56,12 @@ def onboarding(sessions: list[tuple[str, str]] | None, error: str = "") -> str:
     ]
     for i, (name, state) in enumerate(sessions, 1):
         lines.append(f"{i}. {name} — {state_label(state)}")
-    lines += ["", "发 /switch 1 选中第 1 个，然后直接发消息就行；/list 随时看列表，/read 看最近回复。"]
+    lines += ["", "发 /switch 1 选中第 1 个，然后直接发消息就行；也可以发 /list 后点一下要接管的会话。/read 看最近回复。"]
     return "\n".join(lines)
 
 
 def no_session_picked() -> str:
-    return "这条消息没有对应的会话。发 /list 选一个。"
+    return "这条消息没有对应的会话。发 /list 后点一下要接管的会话。"
 
 
 # ---- submit failures (acp_server prefixes "⚠️ ") -----------------------------
@@ -54,7 +71,7 @@ def empty() -> str:
 
 
 def busy_lock(name: str) -> str:
-    return f"{_q(name)}上一条还在发送中，这条没发。几秒后再试一次。"
+    return f"{_q(name)}上一条还在发送中，这条没发。等它回完再发。"
 
 
 def busy_running(name: str) -> str:
@@ -85,20 +102,20 @@ def draft_present(name: str) -> str:
     return f"{_q(name)}的输入框里还有没发出去的草稿（在 Mac 上打的），为了不盖掉它，这条没发。草稿处理掉以后再发。"
 
 
-def duplicate() -> str:
-    return "这条和刚发出去的内容一样，已经跳过（30 秒内不重复发）。"
+def duplicate(window: float = 30.0) -> str:
+    return f"这条和刚发出去的内容一样，已经跳过（{_fmt_duration(window)}内不重复发）。刚才如果没看到回复，发 /read 看进展。"
 
 
 def cmd_failed(detail: str) -> str:
     return f"cmux 没有执行这次操作：{detail}"
 
 
-def no_ack(name: str) -> str:
-    return f"已经打进{_q(name)}的输入框，但 15 秒内没看到它开始处理，可能没送进对话。发 /read 看看有没有到。"
+def no_ack(name: str, ack_timeout: float = 15.0) -> str:
+    return f"已经打进{_q(name)}的输入框，但 {_fmt_duration(ack_timeout)}内没看到它开始处理，可能没送进对话。发 /read 看看有没有到。"
 
 
-def timeout(name: str) -> str:
-    return f"等了 30 分钟还没有回复，{_q(name)}可能还在跑。发 /read 看进展，或者 /stop 中断。"
+def timeout(name: str, turn_timeout: float = 1800.0) -> str:
+    return f"等了 {_fmt_duration(turn_timeout)}还没有回复，{_q(name)}可能还在跑。发 /read 看进展，或者 /stop 中断。"
 
 
 def cancelled(name: str) -> str:
@@ -123,11 +140,15 @@ def dialog_during_turn(name: str) -> str:
 
 # ---- /read ----------------------------------------------------------------
 
-def read_header(name: str, n: int) -> str:
+def read_header(name: str, n: int, state: str = "") -> str:
+    if state:
+        return f"📋 {_q(name)} · {state_label(state)} · 最近 {n} 条："
     return f"📋 {_q(name)}最近 {n} 条："
 
 
-def read_empty(name: str) -> str:
+def read_empty(name: str, state: str = "") -> str:
+    if state:
+        return f"{_q(name)} · {state_label(state)} · 还没有可显示的对话记录。"
     return f"{_q(name)}还没有可显示的对话记录。"
 
 

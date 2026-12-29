@@ -33,6 +33,7 @@ class ConfigFileTests(unittest.TestCase):
             "HOOKLESS_POLL": 2.0,
             "DEDUP_WINDOW": 30.0,
             "READ_DEFAULT": 5,
+            "REPLY_TAG": "changed",
         }
         for k, v in config._BASE.items():
             setattr(config, k, v)
@@ -58,6 +59,7 @@ class ConfigFileTests(unittest.TestCase):
             'spawn_name = "新名字"\n'
             "read_default = 7\n"
             "spawn_timeout = 12.5\n"
+            'reply_tag = "always"\n'
         )
         changed, err = config.refresh()
         self.assertTrue(changed)
@@ -66,6 +68,7 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(config.SPAWN_NAME, "新名字")
         self.assertEqual(config.READ_DEFAULT, 7)
         self.assertEqual(config.SPAWN_TIMEOUT, 12.5)
+        self.assertEqual(config.REPLY_TAG, "always")
 
         # explicit empty string clears spawn_cwd and falls back to params.cwd
         self._replace('spawn_cwd = ""\n')
@@ -99,6 +102,7 @@ class ConfigFileTests(unittest.TestCase):
             "spawn_timeout = -1\n",
             "read_default = 0\n",
             'spawn_command = 123\n',
+            'reply_tag = "sometimes"\n',
             "[section]\nspawn_name = \"x\"\n",
         ):
             self._replace(bad)
